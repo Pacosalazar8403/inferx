@@ -1,5 +1,6 @@
-"""Gateway configuration: which backends exist, how requests are routed,
-how failures are retried and contained, and how long a request may take.
+"""Gateway configuration: which backends exist, what they cost, how requests
+are routed, how failures are retried and contained, and how long a request
+may take.
 
 Loaded from a TOML file so several backends can be described in one place.
 Secrets never go in this file: a backend names the environment variable
@@ -19,8 +20,29 @@ from inferx.backends.mock import MockBackend
 from inferx.backends.openai_compatible import OpenAICompatibleBackend
 from inferx.backends.retrying import RetryingBackend, RetryPolicy
 from inferx.circuit_breaker import CircuitBreaker
+from inferx.cost import Pricing
 from inferx.metrics import Metrics
 from inferx.router import LengthRouter
+
+
+class PricingConfig(BaseModel):
+    """A backend's prices, in US dollars per million tokens.
+
+    Both prices are required, so a backend is either fully priced or not
+    priced at all. TOML allows inf and nan as floats, which make no sense
+    as prices, so they're rejected.
+    """
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    usd_per_million_input_tokens: float = Field(ge=0)
+    usd_per_million_output_tokens: float = Field(ge=0)
+
+    def to_pricing(self) -> Pricing:
+        return Pricing(
+            usd_per_million_input_tokens=self.usd_per_million_input_tokens,
+            usd_per_million_output_tokens=self.usd_per_million_output_tokens,
+        )
 
 
 class MockBackendConfig(BaseModel):
@@ -31,6 +53,8 @@ class MockBackendConfig(BaseModel):
     latency_seconds: float = Field(default=0.0, ge=0)
     fail: bool = False
     retryable_failures: bool = True
+    # Without prices, this backend's cost is unknown (not zero).
+    pricing: PricingConfig | None = None
 
 
 class OpenAIBackendConfig(BaseModel):
@@ -42,6 +66,8 @@ class OpenAIBackendConfig(BaseModel):
     model: str = Field(min_length=1)
     api_key_env: str | None = None
     timeout_seconds: float = Field(default=30.0, gt=0)
+    # Without prices, this backend's cost is unknown (not zero).
+    pricing: PricingConfig | None = None
 
 
 # The "type" field decides which of the two models above validates a backend.
@@ -147,11 +173,27 @@ class GatewayConfig(BaseModel):
         return self
 
 
-# Used when no config file is given, so tests and CI need no setup.
+# Used when no config file is given, so tests and CI need no setup. The prices
+# are made up, so cost tracking works out of the box. They don't describe any
+# real model, only a cheap small backend and a pricier large one.
 DEFAULT_CONFIG = GatewayConfig(
     backends=[
-        MockBackendConfig(type="mock", name="mock-small"),
-        MockBackendConfig(type="mock", name="mock-large"),
+        MockBackendConfig(
+            type="mock",
+            name="mock-small",
+            pricing=PricingConfig(
+                usd_per_million_input_tokens=0.15,
+                usd_per_million_output_tokens=0.60,
+            ),
+        ),
+        MockBackendConfig(
+            type="mock",
+            name="mock-large",
+            pricing=PricingConfig(
+                usd_per_million_input_tokens=2.50,
+                usd_per_million_output_tokens=10.00,
+            ),
+        ),
     ],
     routing=RoutingConfig(
         small_backend="mock-small",
@@ -222,6 +264,20 @@ def build_backends(config: GatewayConfig, metrics: Metrics | None = None) -> dic
         )
         backends[backend_config.name] = CircuitBreakerBackend(retrying, breaker)
     return backends
+
+
+def build_prices(config: GatewayConfig) -> dict[str, Pricing]:
+    """Each priced backend's prices, keyed by backend name.
+
+    Backends without a pricing table are left out, because their cost is
+    unknown, which is different from free. Counting unknown as zero would
+    make those backends look like the cheapest choice.
+    """
+    return {
+        backend.name: backend.pricing.to_pricing()
+        for backend in config.backends
+        if backend.pricing is not None
+    }
 
 
 def build_router(config: GatewayConfig) -> LengthRouter:

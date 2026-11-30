@@ -3,6 +3,9 @@
 # - "small" is fast and "large" is slower, so latency differs by route.
 # - "broken" always fails, and is only used when a request names it, so the
 #   demo shows retries, 502s, and its circuit opening.
+#
+# Prices are made up (US dollars per million tokens). They only show a cheap
+# small backend next to a pricier large one, so the demo reports real costs.
 
 [routing]
 small_backend = "small"
@@ -23,12 +26,24 @@ type = "mock"
 name = "small"
 latency_seconds = 0.05
 
+[backends.pricing]
+usd_per_million_input_tokens = 0.15
+usd_per_million_output_tokens = 0.60
+
 [[backends]]
 type = "mock"
 name = "large"
 latency_seconds = 0.4
 
+[backends.pricing]
+usd_per_million_input_tokens = 2.50
+usd_per_million_output_tokens = 10.00
+
 [[backends]]
 type = "mock"
 name = "broken"
 fail = true
+
+[backends.pricing]
+usd_per_million_input_tokens = 0.15
+usd_per_million_output_tokens = 0.60
