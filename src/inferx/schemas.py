@@ -20,11 +20,15 @@ class ChatCompletionRequest(BaseModel):
 
 
 class Usage(BaseModel):
-    """Token counts for one request, used later for cost tracking."""
+    """Token counts for one request, used for cost tracking.
 
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
+    Negative counts are rejected, so a buggy backend can't produce a
+    negative cost.
+    """
+
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
 
 
 class Choice(BaseModel):

@@ -28,14 +28,26 @@ cooldown_seconds = 30.0
 [limits]
 request_timeout_seconds = 60.0
 
+# Local models have no per-token charge, so their price is 0 (US dollars per
+# million tokens). That's different from leaving pricing out, which means the
+# cost is unknown. Hardware and electricity aren't counted.
+
 [[backends]]
 type = "openai"
 name = "ollama-small"
 base_url = "http://127.0.0.1:11434/v1"
 model = "llama3.2:1b"
 
+[backends.pricing]
+usd_per_million_input_tokens = 0
+usd_per_million_output_tokens = 0
+
 [[backends]]
 type = "openai"
 name = "ollama-large"
 base_url = "http://127.0.0.1:11434/v1"
 model = "llama3.2:3b"
+
+[backends.pricing]
+usd_per_million_input_tokens = 0
+usd_per_million_output_tokens = 0

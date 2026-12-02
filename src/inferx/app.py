@@ -8,7 +8,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated
@@ -19,17 +19,22 @@ from starlette.routing import Match
 from inferx.backends.base import Backend, BackendError
 from inferx.backends.circuit_breaking import CircuitOpenError
 from inferx.config import Settings, load_gateway_config
-from inferx.gateway_config import build_backends, build_router
+from inferx.cost import Pricing, format_cost_usd
+from inferx.gateway_config import build_backends, build_prices, build_router
 from inferx.metrics import CONTENT_TYPE, UNMATCHED_ROUTE, Metrics
 from inferx.observability import configure_logging, reset_request_id, set_request_id
 from inferx.router import LengthRouter, UnknownModelError
-from inferx.schemas import ChatCompletionRequest, ChatCompletionResponse
+from inferx.schemas import ChatCompletionRequest, ChatCompletionResponse, Usage
 
 # Read the version from the installed package metadata (which comes from
 # pyproject.toml), so the version number lives in exactly one place.
 APP_VERSION = version("inferx")
 
 REQUEST_ID_HEADER = "X-Request-ID"
+
+# Estimated cost of a successful response, in US dollars. Only sent when the
+# backend that answered has prices configured.
+COST_HEADER = "X-InferX-Cost"
 
 # Accept a caller's request ID only if it's short and uses safe characters,
 # so it can't be used to inject fake entries into the logs.
@@ -85,6 +90,17 @@ def routing_headers(backend: str, reason: str, fallback_from: str | None) -> dic
     return headers
 
 
+def response_cost(backend: str, usage: Usage, prices: Mapping[str, Pricing]) -> float | None:
+    """Estimated cost of a response, or None if the backend has no prices.
+
+    None means unknown, not free, so it's never reported as zero.
+    """
+    pricing = prices.get(backend)
+    if pricing is None:
+        return None
+    return pricing.cost_usd(usage)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Build the router and backends at startup, close backends at shutdown."""
@@ -97,12 +113,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.router = build_router(gateway_config)
     app.state.metrics = Metrics()
     app.state.backends = build_backends(gateway_config, metrics=app.state.metrics)
+    app.state.prices = build_prices(gateway_config)
     app.state.metrics.watch_circuit_breakers(app.state.backends)
     app.state.request_timeout_seconds = gateway_config.limits.request_timeout_seconds
     logger.info(
         "inferx started",
         extra={
             "backends": sorted(app.state.backends),
+            "priced_backends": sorted(app.state.prices),
             "request_timeout_seconds": app.state.request_timeout_seconds,
         },
     )
@@ -168,6 +186,10 @@ async def log_requests(
                 "route_reason": getattr(request.state, "route_reason", None),
                 "fallback_from": getattr(request.state, "fallback_from", None),
                 "backend_latency_ms": getattr(request.state, "backend_latency_ms", None),
+                # Only set on success. cost_usd stays empty for unpriced backends.
+                "prompt_tokens": getattr(request.state, "prompt_tokens", None),
+                "completion_tokens": getattr(request.state, "completion_tokens", None),
+                "cost_usd": getattr(request.state, "cost_usd", None),
             },
         )
         return response
@@ -187,6 +209,11 @@ def get_backends(request: Request) -> dict[str, Backend]:
     them, so tests can swap in different ones.
     """
     return request.app.state.backends
+
+
+def get_prices(request: Request) -> dict[str, Pricing]:
+    """Provide each priced backend's prices, keyed by backend name."""
+    return request.app.state.prices
 
 
 def get_request_timeout(request: Request) -> float:
@@ -223,6 +250,7 @@ async def chat_completions(
     response: Response,
     router: Annotated[LengthRouter, Depends(get_router)],
     backends: Annotated[dict[str, Backend], Depends(get_backends)],
+    prices: Annotated[dict[str, Pricing], Depends(get_prices)],
     request_timeout_seconds: Annotated[float, Depends(get_request_timeout)],
     metrics: Annotated[Metrics, Depends(get_metrics)],
 ) -> ChatCompletionResponse:
@@ -302,6 +330,20 @@ async def chat_completions(
                     ) from error
 
                 metrics.backend_attempts.labels(backend=backend_name, outcome="success").inc()
+
+                # Charge the backend that actually answered, which after a
+                # fallback is not the one the router picked.
+                usage = result.usage
+                cost_usd = response_cost(backend_name, usage, prices)
+                metrics.record_usage(
+                    backend_name, usage.prompt_tokens, usage.completion_tokens, cost_usd
+                )
+                http_request.state.prompt_tokens = usage.prompt_tokens
+                http_request.state.completion_tokens = usage.completion_tokens
+                http_request.state.cost_usd = cost_usd
+                if cost_usd is not None:
+                    headers[COST_HEADER] = format_cost_usd(cost_usd)
+
                 response.headers.update(headers)
                 return result
 

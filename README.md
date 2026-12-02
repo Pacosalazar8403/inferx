@@ -8,7 +8,7 @@ An LLM inference gateway with cost-aware routing, fault tolerance, and reproduci
 
 ## What it does
 
-InferX sits between client applications and multiple language model backends. Each request is routed to the cheapest backend that can handle it, while the gateway handles failures, enforces rate limits, and records cost and latency for every request.
+InferX sits between client applications and multiple language model backends. Each request is routed to a backend, while the gateway handles failures and records latency, token usage, and estimated cost for every request.
 
 ### Current features
 
@@ -19,15 +19,16 @@ InferX sits between client applications and multiple language model backends. Ea
 - Fallback to other backends, in a configured order, when the routed backend keeps failing with transient errors (only for `"auto"` requests)
 - Circuit breakers per backend: after repeated failures, a backend is skipped instantly for a cooldown period, then tested with a single probe request before traffic returns
 - A total time budget per request across retries, backoff waits, and fallbacks; when it runs out, in-progress work is cancelled and the client gets a `504`
-- Prometheus metrics at `/metrics`: request rate and latency histograms, backend outcomes, retries, fallbacks, deadlines, and current circuit breaker states
+- Cost tracking: per-backend prices (US dollars per million input and output tokens) in the config, with the estimated cost of every successful response in an `X-InferX-Cost` header, the request log, and a Prometheus counter. Backends without prices report unknown cost, never zero
+- Prometheus metrics at `/metrics`: request rate and latency histograms, backend outcomes, retries, fallbacks, deadlines, current circuit breaker states, tokens, and estimated cost
 - Docker Compose setup that runs InferX and Prometheus together, with a traffic script to try it out
 - An open-loop load generator and rate sweep script, with measured results and their method in [`benchmarks/`](benchmarks/README.md)
-- `X-InferX-Backend`, `X-InferX-Route-Reason`, and `X-InferX-Fallback-From` response headers show which backend answered, why, and whether it was a fallback, including on failures
-- Structured JSON logs with one line per request: request ID, status, route decision, fallback, total latency, and backend latency
+- `X-InferX-Backend`, `X-InferX-Route-Reason`, and `X-InferX-Fallback-From` response headers show which backend answered, why, and whether it was a fallback, including on failures; `X-InferX-Cost` shows the estimated cost of a successful response
+- Structured JSON logs with one line per request: request ID, status, route decision, fallback, total latency, backend latency, token counts, and estimated cost
 - Request IDs on every log line, including retries, fallbacks, circuit breaker changes, and deadlines, generated per request or reused from a safe incoming `X-Request-ID` header, and returned to the caller
 - OpenAI-compatible HTTP backend that works with Ollama, vLLM, and hosted model APIs
 - Mock backend with simulated latency and forced failures (retryable or permanent), used for tests and CI
-- Strict config validation at startup: typos, unknown backend types, duplicate names, invalid retry, fallback, circuit breaker, or time limit settings, backend timeouts longer than the request budget, and missing API key variables are rejected before the server accepts traffic
+- Strict config validation at startup: typos, unknown backend types, duplicate names, invalid retry, fallback, circuit breaker, time limit, or price settings, backend timeouts longer than the request budget, and missing API key variables are rejected before the server accepts traffic
 - Clear errors: `422` for invalid requests, `404` for unknown models, `502` when backends fail, `504` when the time budget runs out (full details go to the server logs, not to the client)
 - Docker image: multi-stage build with locked dependencies, runs as a non-root user, and has a built-in health check
 - `/health` endpoint and auto-generated OpenAPI docs
@@ -43,7 +44,7 @@ InferX sits between client applications and multiple language model backends. Ea
 - Routing by cost budget and latency target
 - Smarter routing, evaluated against the length-based router as a baseline
 - Per-key rate limiting and response caching (Redis)
-- Usage and cost tracking (PostgreSQL)
+- Persistent usage and cost history per client (PostgreSQL)
 
 ## Benchmarks
 
@@ -88,7 +89,7 @@ curl -s -i http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model": "auto", "messages": [{"role": "user", "content": "Hello InferX"}]}'
 ```
 
-The `x-inferx-backend`, `x-inferx-route-reason`, and `x-request-id` headers show which backend handled the request, why, and the ID to search for in the logs. Interactive API docs are available at http://127.0.0.1:8000/docs, and metrics at http://127.0.0.1:8000/metrics.
+The `x-inferx-backend`, `x-inferx-route-reason`, `x-inferx-cost`, and `x-request-id` headers show which backend handled the request, why, its estimated cost in US dollars, and the ID to search for in the logs. The built-in mock backends have made-up prices, so the cost header works without any setup. Interactive API docs are available at http://127.0.0.1:8000/docs, and metrics at http://127.0.0.1:8000/metrics.
 
 ### Using real models with Ollama
 
@@ -228,6 +229,8 @@ Requests 2 to 4 are the fair comparison, since the model was warm for all of the
 | `inferx_fallbacks_total` | counter | `from_backend`, `to_backend` | Requests moved to another backend |
 | `inferx_deadline_exceeded_total` | counter | `backend` | Requests that ran out of their time budget |
 | `inferx_circuit_breaker_state` | gauge | `backend`, `state` | `1` for each backend's current circuit state (`closed`, `open`, `half_open`), `0` for the others |
+| `inferx_tokens_total` | counter | `backend`, `kind` | Tokens in successful responses, by `prompt` or `completion`, as reported by the backend that answered |
+| `inferx_cost_usd_total` | counter | `backend` | Estimated cost of successful responses, in US dollars. Backends without prices are not counted |
 
 Labels only ever hold a small, fixed set of values. Requests to unknown paths are counted under `route="unmatched"` rather than their raw path, so random URLs can't create unlimited time series. The latency buckets span 10 milliseconds to 60 seconds, since model requests range from milliseconds to a cold start of about 25 seconds.
 
@@ -243,6 +246,9 @@ histogram_quantile(0.95, sum by (le) (rate(inferx_http_request_duration_seconds_
 # What happened at each backend
 sum by (backend, outcome) (inferx_backend_attempts_total)
 
+# Estimated spend per backend over the last hour, in US dollars
+sum by (backend) (increase(inferx_cost_usd_total[1h]))
+
 # Backends whose circuit is open right now
 inferx_circuit_breaker_state{state="open"} == 1
 ```
@@ -254,10 +260,10 @@ inferx_circuit_breaker_state{state="open"} == 1
 InferX writes JSON logs to the terminal, one object per line. Every log line written while handling a request includes that request's ID. Every request produces one `request completed` line, for example:
 
 ```json
-{"timestamp": "2026-11-04T23:24:02.285421+00:00", "level": "INFO", "logger": "inferx.app", "message": "request completed", "request_id": "juan-test-002", "method": "POST", "path": "/v1/chat/completions", "status": 200, "latency_ms": 269.69, "backend": "ollama-small", "route_reason": "short_prompt", "fallback_from": null, "backend_latency_ms": 267.84}
+{"timestamp": "2026-11-04T23:24:02.285421+00:00", "level": "INFO", "logger": "inferx.app", "message": "request completed", "request_id": "juan-test-002", "method": "POST", "path": "/v1/chat/completions", "status": 200, "latency_ms": 269.69, "backend": "ollama-small", "route_reason": "short_prompt", "fallback_from": null, "backend_latency_ms": 267.84, "prompt_tokens": 31, "completion_tokens": 9, "cost_usd": 0.0}
 ```
 
-`latency_ms` is the total time inside InferX, and `backend_latency_ms` is the time spent waiting on backends (including retries and fallbacks), so the difference is the gateway's own overhead. `backend` is the backend that answered (or was being tried when the request ended), and `fallback_from` is the routed backend it replaced, if any.
+`latency_ms` is the total time inside InferX, and `backend_latency_ms` is the time spent waiting on backends (including retries and fallbacks), so the difference is the gateway's own overhead. `backend` is the backend that answered (or was being tried when the request ended), and `fallback_from` is the routed backend it replaced, if any. `prompt_tokens` and `completion_tokens` come from the backend's response, and `cost_usd` is the estimated cost, charged to the backend that answered. They're empty when the request failed, and `cost_usd` is also empty when that backend has no prices.
 
 Other log lines:
 
@@ -306,6 +312,10 @@ type = "openai"
 name = "ollama-small"
 base_url = "http://127.0.0.1:11434/v1"
 model = "llama3.2:1b"
+
+[backends.pricing]
+usd_per_million_input_tokens = 0
+usd_per_million_output_tokens = 0
 ```
 
 Backend types:
@@ -335,6 +345,11 @@ Limits (optional):
 
 - `request_timeout_seconds`: total time budget per request, up to 600 (default 60). The default leaves room for a model's cold start, which took about 25 seconds in local testing.
 
+Prices (optional, per backend), in a `[backends.pricing]` table placed right after its `[[backends]]` entry:
+
+- `usd_per_million_input_tokens` and `usd_per_million_output_tokens`: both required when the table is present, at least 0, and finite
+- Leave the table out when a backend's price isn't known. Its cost is then reported as unknown (no `X-InferX-Cost` header, no cost metric), not as zero, so it never looks like the cheapest option. Local models like Ollama have no per-token charge, so the example config prices them at `0`
+
 API keys never go in the config file. Set `api_key_env` to the name of an environment variable, and InferX reads the key from that variable at startup.
 
 The `max_small_prompt_chars` threshold in the example is a starting guess, not a tuned value. Choosing it from measured cost and quality data is part of the planned work.
@@ -353,6 +368,10 @@ The `max_small_prompt_chars` threshold in the example is a starting guess, not a
 - **One retry and circuit breaker policy for all backends.** A hosted API might deserve different settings than a local model.
 - **Retries can stack with other layers.** If clients and model servers also retry, attempts multiply. Keep `max_attempts` small.
 - **The Docker setup reaches a local Ollama only through host networking.** That works on Linux for development but gives up network isolation. The image is also not published to a registry yet.
+- **Costs are estimates, not billing.** They use the token counts each backend reports and the prices in the config file, so prices must be updated by hand when a provider changes them, and discounts like cached input tokens or batch pricing aren't modeled. Floats are used, which is fine for estimates but not for invoices.
+- **Only successful responses are charged.** Failed attempts, retries, and timed-out requests are counted as free, but some hosted APIs bill for them, so real spend can be higher.
+- **The mock backend counts tokens as words.** Its costs only show the mechanics, not real token counts.
+- **Cost lives in in-memory counters.** It resets on restart and isn't broken down per client; long-term history comes from Prometheus or the logs.
 
 ## Running tests
 
@@ -360,4 +379,4 @@ The `max_small_prompt_chars` threshold in the example is a starting guess, not a
 uv run pytest -v
 ```
 
-Tests use mock backends, a mock HTTP transport, a fake sleep function, and a fake clock, so they never need a model server. The deadline tests use short real timeouts (about 0.2 seconds) to check that cancellation really happens. Each
+Tests use mock backends, a mock HTTP transport, a fake sleep function, and a fake clock, so they never need a model server. The deadline tests use short real timeouts (about 0.2 seconds) to check that cancellation really happens. Each test starts its own app with its own metrics registry, so tests never share state.

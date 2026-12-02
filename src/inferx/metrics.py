@@ -108,6 +108,32 @@ class Metrics:
             ["backend"],
             registry=self.registry,
         )
+        self.tokens = Counter(
+            "inferx_tokens",
+            "Tokens in successful responses, as reported by the backend that answered.",
+            ["backend", "kind"],
+            registry=self.registry,
+        )
+        self.cost = Counter(
+            "inferx_cost_usd",
+            "Estimated cost of successful responses, in US dollars. "
+            "Backends without configured prices are not counted.",
+            ["backend"],
+            registry=self.registry,
+        )
+
+    def record_usage(
+        self,
+        backend: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_usd: float | None,
+    ) -> None:
+        """Count one successful response's tokens, and its cost if it's known."""
+        self.tokens.labels(backend=backend, kind="prompt").inc(prompt_tokens)
+        self.tokens.labels(backend=backend, kind="completion").inc(completion_tokens)
+        if cost_usd is not None:
+            self.cost.labels(backend=backend).inc(cost_usd)
 
     def watch_circuit_breakers(self, backends: Mapping[str, Any]) -> None:
         """Report these backends' circuit states on every scrape."""
