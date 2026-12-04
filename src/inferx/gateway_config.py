@@ -12,7 +12,7 @@ import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from inferx.backends.base import Backend
 from inferx.backends.circuit_breaking import CircuitBreakerBackend
@@ -22,7 +22,7 @@ from inferx.backends.retrying import RetryingBackend, RetryPolicy
 from inferx.circuit_breaker import CircuitBreaker
 from inferx.cost import Pricing
 from inferx.metrics import Metrics
-from inferx.router import LengthRouter
+from inferx.router import CostCandidate, CostRouter, LengthRouter, Router
 
 
 class PricingConfig(BaseModel):
@@ -53,6 +53,9 @@ class MockBackendConfig(BaseModel):
     latency_seconds: float = Field(default=0.0, ge=0)
     fail: bool = False
     retryable_failures: bool = True
+    # How many tokens (prompt plus reply) one request may use. Required for
+    # backends the cost router can choose.
+    max_context_tokens: int | None = Field(default=None, gt=0)
     # Without prices, this backend's cost is unknown (not zero).
     pricing: PricingConfig | None = None
 
@@ -66,6 +69,9 @@ class OpenAIBackendConfig(BaseModel):
     model: str = Field(min_length=1)
     api_key_env: str | None = None
     timeout_seconds: float = Field(default=30.0, gt=0)
+    # How many tokens (prompt plus reply) one request may use. Required for
+    # backends the cost router can choose.
+    max_context_tokens: int | None = Field(default=None, gt=0)
     # Without prices, this backend's cost is unknown (not zero).
     pricing: PricingConfig | None = None
 
@@ -77,14 +83,40 @@ BackendConfig = Annotated[
 ]
 
 
-class RoutingConfig(BaseModel):
+class LengthRoutingConfig(BaseModel):
+    """Route "auto" requests by prompt length: short to small, long to large."""
+
     model_config = ConfigDict(extra="forbid")
 
+    strategy: Literal["length"] = "length"
     small_backend: str
     large_backend: str
     max_small_prompt_chars: int = Field(gt=0)
     # Backends to try, in order, when the routed backend keeps failing.
     fallback_backends: list[str] = Field(default_factory=list)
+
+
+class CostRoutingConfig(BaseModel):
+    """Route "auto" requests to the cheapest candidate that fits them.
+
+    Fallbacks aren't configured here: they're the other fitting candidates,
+    from cheapest to most expensive. default_output_tokens is the reply size
+    assumed for requests without max_tokens, capped at the API's own
+    max_tokens limit.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: Literal["cost"]
+    candidates: list[str] = Field(min_length=1)
+    default_output_tokens: int = Field(default=512, gt=0, le=4096)
+
+
+# The "strategy" field decides which routing model validates [routing].
+RoutingConfig = Annotated[
+    LengthRoutingConfig | CostRoutingConfig,
+    Field(discriminator="strategy"),
+]
 
 
 class RetryConfig(BaseModel):
@@ -149,6 +181,17 @@ class GatewayConfig(BaseModel):
     circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
 
+    @field_validator("routing", mode="before")
+    @classmethod
+    def default_to_length_routing(cls, value: object) -> object:
+        """Treat a [routing] table without a strategy as "length".
+
+        Configs written before the cost router existed keep working unchanged.
+        """
+        if isinstance(value, dict) and "strategy" not in value:
+            return {**value, "strategy": "length"}
+        return value
+
     @model_validator(mode="after")
     def check_backend_names_are_unique(self) -> "GatewayConfig":
         names = [backend.name for backend in self.backends]
@@ -169,6 +212,41 @@ class GatewayConfig(BaseModel):
             raise ValueError(
                 f"backends {too_slow} have a timeout_seconds longer than "
                 f"request_timeout_seconds ({deadline}), so a slow attempt could never finish"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_cost_candidates(self) -> "GatewayConfig":
+        """Every cost router candidate must exist and have prices and a context size.
+
+        The router can only rank backends it knows enough about, and a backend
+        with unknown cost must never win by looking free.
+        """
+        if not isinstance(self.routing, CostRoutingConfig):
+            return self
+
+        names = self.routing.candidates
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"routing candidates are listed more than once: {duplicates}")
+
+        by_name = {backend.name: backend for backend in self.backends}
+        unknown = sorted(name for name in names if name not in by_name)
+        if unknown:
+            raise ValueError(f"routing candidates refer to unknown backends: {unknown}")
+
+        unpriced = sorted(name for name in names if by_name[name].pricing is None)
+        if unpriced:
+            raise ValueError(
+                f"routing candidates {unpriced} have no [backends.pricing] table, "
+                "so the cost router can't compare them"
+            )
+
+        no_context = sorted(name for name in names if by_name[name].max_context_tokens is None)
+        if no_context:
+            raise ValueError(
+                f"routing candidates {no_context} have no max_context_tokens, "
+                "so the cost router can't tell which requests fit them"
             )
         return self
 
@@ -195,7 +273,7 @@ DEFAULT_CONFIG = GatewayConfig(
             ),
         ),
     ],
-    routing=RoutingConfig(
+    routing=LengthRoutingConfig(
         small_backend="mock-small",
         large_backend="mock-large",
         max_small_prompt_chars=200,
@@ -280,12 +358,37 @@ def build_prices(config: GatewayConfig) -> dict[str, Pricing]:
     }
 
 
-def build_router(config: GatewayConfig) -> LengthRouter:
-    """Create the router, checking that it only refers to real backends."""
+def build_router(config: GatewayConfig) -> Router:
+    """Create the configured router, checking that it only refers to real backends."""
+    available = {backend.name for backend in config.backends}
+    routing = config.routing
+
+    if isinstance(routing, CostRoutingConfig):
+        # check_cost_candidates already confirmed that every candidate exists
+        # and has prices and a context size.
+        by_name = {backend.name: backend for backend in config.backends}
+        candidates = []
+        for name in routing.candidates:
+            backend = by_name[name]
+            if backend.pricing is None or backend.max_context_tokens is None:
+                raise AssertionError(f"candidate '{name}' passed validation incomplete")
+            candidates.append(
+                CostCandidate(
+                    name=name,
+                    pricing=backend.pricing.to_pricing(),
+                    max_context_tokens=backend.max_context_tokens,
+                )
+            )
+        return CostRouter(
+            candidates,
+            available_backends=available,
+            default_output_tokens=routing.default_output_tokens,
+        )
+
     return LengthRouter(
-        small_backend=config.routing.small_backend,
-        large_backend=config.routing.large_backend,
-        max_small_prompt_chars=config.routing.max_small_prompt_chars,
-        available_backends={backend.name for backend in config.backends},
-        fallback_backends=config.routing.fallback_backends,
+        small_backend=routing.small_backend,
+        large_backend=routing.large_backend,
+        max_small_prompt_chars=routing.max_small_prompt_chars,
+        available_backends=available,
+        fallback_backends=routing.fallback_backends,
     )

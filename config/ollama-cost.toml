@@ -1,0 +1,52 @@
+# The same two local Ollama models as ollama.toml, routed by cost instead of
+# prompt length: each "auto" request goes to the cheapest model whose context
+# window fits it, and the other fitting model becomes its fallback.
+#
+# Both models are local, so both cost 0 per token. Equal costs keep the order
+# of `candidates`, so the 1B model handles everything that fits. To see the
+# router trade cost against size, give the models different prices (for
+# example, the prices of hosted models you're comparing against).
+
+[routing]
+strategy = "cost"
+candidates = ["ollama-small", "ollama-large"]
+# Reply size assumed for requests that don't set max_tokens.
+default_output_tokens = 512
+
+[retry]
+max_attempts = 3
+base_delay_seconds = 0.1
+max_delay_seconds = 2.0
+
+[circuit_breaker]
+failure_threshold = 5
+cooldown_seconds = 30.0
+
+[limits]
+request_timeout_seconds = 60.0
+
+# max_context_tokens is the window Ollama actually serves, which is set by its
+# num_ctx option and is much smaller than the 128K tokens Llama 3.2 supports.
+# 2048 is a conservative value; raise it if you raise num_ctx.
+
+[[backends]]
+type = "openai"
+name = "ollama-small"
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.2:1b"
+max_context_tokens = 2048
+
+[backends.pricing]
+usd_per_million_input_tokens = 0
+usd_per_million_output_tokens = 0
+
+[[backends]]
+type = "openai"
+name = "ollama-large"
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.2:3b"
+max_context_tokens = 2048
+
+[backends.pricing]
+usd_per_million_input_tokens = 0
+usd_per_million_output_tokens = 0
