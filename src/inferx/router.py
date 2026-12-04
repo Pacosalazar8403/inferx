@@ -1,12 +1,13 @@
 """Decide which backend handles each request.
 
-The router only makes decisions. It never calls a backend itself, which
-keeps it easy to test and easy to replace with a smarter router later.
+Routers only make decisions. They never call a backend themselves, which
+keeps them easy to test and lets the app swap one routing strategy for
+another without changing the endpoint.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 from inferx.schemas import ChatCompletionRequest
 
@@ -30,6 +31,20 @@ class RouteDecision:
     backend: str
     reason: RouteReason
     fallbacks: tuple[str, ...] = ()
+
+
+class Router(Protocol):
+    """Anything that can pick a backend for a request.
+
+    This is a Protocol, not a base class: any object with a matching route()
+    method counts as a router, without inheriting from anything. The app only
+    depends on this interface, so routing strategies can be swapped (or faked
+    in tests) without touching the endpoint.
+    """
+
+    def route(self, request: ChatCompletionRequest) -> RouteDecision:
+        """Pick a backend, or raise UnknownModelError for an unknown model name."""
+        ...
 
 
 def prompt_length_chars(request: ChatCompletionRequest) -> int:

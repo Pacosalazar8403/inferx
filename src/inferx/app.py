@@ -23,7 +23,7 @@ from inferx.cost import Pricing, format_cost_usd
 from inferx.gateway_config import build_backends, build_prices, build_router
 from inferx.metrics import CONTENT_TYPE, UNMATCHED_ROUTE, Metrics
 from inferx.observability import configure_logging, reset_request_id, set_request_id
-from inferx.router import LengthRouter, UnknownModelError
+from inferx.router import Router, UnknownModelError
 from inferx.schemas import ChatCompletionRequest, ChatCompletionResponse, Usage
 
 # Read the version from the installed package metadata (which comes from
@@ -197,8 +197,12 @@ async def log_requests(
         reset_request_id(token)
 
 
-def get_router(request: Request) -> LengthRouter:
-    """Provide the router created at startup."""
+def get_router(request: Request) -> Router:
+    """Provide the router created at startup.
+
+    The endpoint only knows the Router interface, so any routing strategy
+    (or a fake one in tests) works here.
+    """
     return request.app.state.router
 
 
@@ -248,7 +252,7 @@ async def chat_completions(
     chat_request: ChatCompletionRequest,
     http_request: Request,
     response: Response,
-    router: Annotated[LengthRouter, Depends(get_router)],
+    router: Annotated[Router, Depends(get_router)],
     backends: Annotated[dict[str, Backend], Depends(get_backends)],
     prices: Annotated[dict[str, Pricing], Depends(get_prices)],
     request_timeout_seconds: Annotated[float, Depends(get_request_timeout)],
