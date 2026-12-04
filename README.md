@@ -8,15 +8,17 @@ An LLM inference gateway with cost-aware routing, fault tolerance, and reproduci
 
 ## What it does
 
-InferX sits between client applications and multiple language model backends. Each request is routed to a backend, while the gateway handles failures and records latency, token usage, and estimated cost for every request.
+InferX sits between client applications and multiple language model backends. Each request is routed to a backend by a configurable strategy (by prompt length, or to the cheapest backend that fits), while the gateway handles failures and records latency, token usage, and estimated cost for every request.
 
 ### Current features
 
 - OpenAI-compatible `POST /v1/chat/completions` endpoint (subset of the format)
 - Multiple backends at once, described in a TOML config file
-- Length-based router: with `"model": "auto"`, short prompts go to a small backend and long prompts go to a large one; clients can also name a backend directly
+- Two routing strategies behind one `Router` interface, chosen in the config; with `"model": "auto"` the router decides, and clients can also name a backend directly
+  - Length router (the default and the baseline): short prompts go to a small backend and long prompts go to a large one
+  - Cost router: each request goes to the cheapest candidate backend whose context window fits the estimated prompt plus the reply allowance; the other fitting candidates become fallbacks, cheapest first
 - Retries with exponential backoff and full jitter for transient failures (timeouts, connection errors, `408`, `429`, `5xx`); permanent failures (other `4xx`, malformed responses) are never retried
-- Fallback to other backends, in a configured order, when the routed backend keeps failing with transient errors (only for `"auto"` requests)
+- Fallback to other backends, in a configured order (or cheapest first with the cost router), when the routed backend keeps failing with transient errors (only for `"auto"` requests)
 - Circuit breakers per backend: after repeated failures, a backend is skipped instantly for a cooldown period, then tested with a single probe request before traffic returns
 - A total time budget per request across retries, backoff waits, and fallbacks; when it runs out, in-progress work is cancelled and the client gets a `504`
 - Cost tracking: per-backend prices (US dollars per million input and output tokens) in the config, with the estimated cost of every successful response in an `X-InferX-Cost` header, the request log, and a Prometheus counter. Backends without prices report unknown cost, never zero
@@ -42,7 +44,7 @@ InferX sits between client applications and multiple language model backends. Ea
 - Grafana dashboards for the metrics
 - Streaming responses for the chat endpoint
 - Routing by cost budget and latency target
-- Smarter routing, evaluated against the length-based router as a baseline
+- Evaluating the cost router against the length router with TrustBench: cost saved versus any change in answer quality
 - Per-key rate limiting and response caching (Redis)
 - Persistent usage and cost history per client (PostgreSQL)
 
@@ -102,6 +104,8 @@ INFERX_CONFIG_PATH=config/ollama.toml uv run uvicorn inferx.app:app --reload --n
 ```
 
 Short prompts now go to `llama3.2:1b` and longer prompts to `llama3.2:3b`. If one model keeps failing, requests fall back to the other.
+
+To route by cost instead, use [`config/ollama-cost.toml`](config/ollama-cost.toml). Both local models cost `0` per token, so the 1B model handles every request that fits its context window; give the models different prices to see the router trade cost against size.
 
 ## Monitoring with Prometheus
 
@@ -322,11 +326,42 @@ Backend types:
 
 - `mock`: fields `name`, optional `latency_seconds`, optional `fail`, optional `retryable_failures` (default true)
 - `openai`: fields `name`, `base_url`, `model`, optional `timeout_seconds` (default 30, at most `request_timeout_seconds`), optional `api_key_env`
+- Both types: optional `max_context_tokens`, the most tokens (prompt plus reply) one request may use; required for cost router candidates. Use the window the server actually serves, which can be smaller than the model's maximum (Ollama's comes from its `num_ctx` option)
 
 Routing settings:
 
+- `strategy` (optional): `"length"` (the default) or `"cost"`
+
+With `strategy = "length"`:
+
 - `small_backend`, `large_backend`, `max_small_prompt_chars`: where `"auto"` requests go, by prompt length
 - `fallback_backends` (optional): backends to try, in order, when the routed backend keeps failing with transient errors. The routed backend is skipped. Leave it out to disable fallback.
+
+With `strategy = "cost"`:
+
+- `candidates`: the backends `"auto"` requests may go to. Each one needs a `[backends.pricing]` table and `max_context_tokens`, which are checked at startup. Backends left out (like a test backend) are only used when a request names them
+- `default_output_tokens` (optional): the reply size assumed for requests without `max_tokens`, from 1 to 4096 (default 512)
+- Fallbacks aren't configured: they're the other candidates that fit, from cheapest to most expensive, so `fallback_backends` is rejected
+
+For each `"auto"` request, the cost router estimates the prompt at one token per 4 characters and adds the reply allowance (`max_tokens`, or `default_output_tokens`). Candidates whose context window holds that total are ranked by estimated cost, using the same formula as the `X-InferX-Cost` header; ties keep the order of `candidates`. If no candidate fits, the request goes to the one with the largest context window instead of being rejected, since the token count is only an estimate. The route reason is `cheapest_fit` or `largest_context`.
+
+```toml
+[routing]
+strategy = "cost"
+candidates = ["ollama-small", "ollama-large"]
+default_output_tokens = 512
+
+[[backends]]
+type = "openai"
+name = "ollama-small"
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.2:1b"
+max_context_tokens = 2048
+
+[backends.pricing]
+usd_per_million_input_tokens = 0
+usd_per_million_output_tokens = 0
+```
 
 Retry settings (all optional, applied to every backend):
 
@@ -367,6 +402,10 @@ The `max_small_prompt_chars` threshold in the example is a starting guess, not a
 - **Permanent failures don't fall back.** This is deliberate, so a misconfigured backend (like a bad API key) shows up as errors instead of silently shifting traffic, but it means some requests fail that another backend could have answered.
 - **One retry and circuit breaker policy for all backends.** A hosted API might deserve different settings than a local model.
 - **Retries can stack with other layers.** If clients and model servers also retry, attempts multiply. Keep `max_attempts` small.
+- **The cost router estimates tokens from characters.** One token per 4 characters is a rough rule for English; other languages and code can differ a lot. The estimate only picks a backend: reported costs always use the backend's real token counts.
+- **The cost router plans for the worst case reply.** It prices the full `max_tokens` (or `default_output_tokens`), but most replies are shorter, so estimates run high, more so for backends with expensive output.
+- **The cost router knows nothing about quality or latency.** It always prefers the cheapest model that fits, even if a pricier one would answer better or faster. Measuring that trade-off is the planned TrustBench evaluation.
+- **The cost router doesn't skip unhealthy backends up front.** If the cheapest candidate's circuit is open, the request fails over to the next one immediately, without calling it, but the decision is still made by price alone.
 - **The Docker setup reaches a local Ollama only through host networking.** That works on Linux for development but gives up network isolation. The image is also not published to a registry yet.
 - **Costs are estimates, not billing.** They use the token counts each backend reports and the prices in the config file, so prices must be updated by hand when a provider changes them, and discounts like cached input tokens or batch pricing aren't modeled. Floats are used, which is fine for estimates but not for invoices.
 - **Only successful responses are charged.** Failed attempts, retries, and timed-out requests are counted as free, but some hosted APIs bill for them, so real spend can be higher.
