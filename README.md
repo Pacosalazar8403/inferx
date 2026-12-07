@@ -25,6 +25,7 @@ InferX sits between client applications and multiple language model backends. Ea
 - Prometheus metrics at `/metrics`: request rate and latency histograms, backend outcomes, retries, fallbacks, deadlines, current circuit breaker states, tokens, and estimated cost
 - Docker Compose setup that runs InferX and Prometheus together, with a traffic script to try it out
 - An open-loop load generator and rate sweep script, with measured results and their method in [`benchmarks/`](benchmarks/README.md)
+- Router evaluation with [TrustBench](https://github.com/Pacosalazar8403/trustbench): a script that runs both routers over the same questions and compares answer quality and cost (see [Router evaluation](#router-evaluation))
 - `X-InferX-Backend`, `X-InferX-Route-Reason`, and `X-InferX-Fallback-From` response headers show which backend answered, why, and whether it was a fallback, including on failures; `X-InferX-Cost` shows the estimated cost of a successful response
 - Structured JSON logs with one line per request: request ID, status, route decision, fallback, total latency, backend latency, token counts, and estimated cost
 - Request IDs on every log line, including retries, fallbacks, circuit breaker changes, and deadlines, generated per request or reused from a safe incoming `X-Request-ID` header, and returned to the caller
@@ -44,7 +45,7 @@ InferX sits between client applications and multiple language model backends. Ea
 - Grafana dashboards for the metrics
 - Streaming responses for the chat endpoint
 - Routing by cost budget and latency target
-- Evaluating the cost router against the length router with TrustBench: cost saved versus any change in answer quality
+- A router that uses a quality signal, not only price and context size, evaluated the same way
 - Per-key rate limiting and response caching (Redis)
 - Persistent usage and cost history per client (PostgreSQL)
 
@@ -70,6 +71,35 @@ Run your own sweep against a running InferX:
 
 ```bash
 scripts/rate_sweep.sh benchmarks/results/my-run
+```
+
+## Router evaluation
+
+Does routing to the cheapest model that fits save money without hurting answers? Both routers were evaluated with [TrustBench](https://github.com/Pacosalazar8403/trustbench), a statistical regression gate for LLM systems, on its 158 dev questions about UCCS policies. Each prompt holds 5 retrieved document chunks and asks for an answer from them only, or an exact "the documents don't say" sentence when they don't contain it.
+
+- **Setup:** llama3.2:1b and llama3.2:3b on Ollama, on one laptop. [`config/eval-length.toml`](config/eval-length.toml) and [`config/eval-cost.toml`](config/eval-cost.toml) differ only in `[routing]`.
+- **Method:** [`scripts/eval_routers.sh`](scripts/eval_routers.sh) starts InferX with each config, sends every question through it with `"model": "auto"`, records the backend, route reason, and `X-InferX-Cost` of every answer, and runs TrustBench's comparison (McNemar's exact test on the 43 questions its deterministic scorers can grade). Raw outputs are in [`benchmarks/router-eval/`](benchmarks/router-eval/), and the answers are committed in TrustBench.
+- **Sanity checks:** the length router matched 3B called directly, and the cost router matched 1B called directly, with no disagreements on the 43 graded questions. Going through the gateway didn't change a single result.
+
+| Router | Routed to | Graded questions passed | Unanswerable questions handled | Cost of 158 answers* |
+|---|---|---|---|---|
+| Length | 3B for all 158 | 24 / 43 (56%) | 7 / 9 | $0.0396 |
+| Cost | 1B for all 158 | 12 / 43 (28%) | 2 / 9 | $0.0136 |
+
+\* Hypothetical prices. Both models run locally for free, so the configs price 1B at $0.10 / $0.20 and 3B at $0.30 / $0.60 per million input / output tokens. The saving depends on that 3 to 1 ratio; the routing and token counts don't.
+
+- **The cost router cut the cost by two thirds and is a significant regression.** It won 0 and lost 12 graded questions (p = 0.0005), and the paired bootstrap puts the change at -27.9 points (95% interval -41.9 to -14.0). TrustBench's gate would block it.
+- **The largest group of losses (5 of 12) was questions the documents don't answer.** 3B says so for 7 of 9 of them; 1B makes up an answer for 7 of 9. The cheap model's failure is overconfidence, not just weaker answers.
+- **Each router sent everything to one model.** Every prompt is longer than the length router's 200-character threshold, so all of them went to 3B, and 1B's context window fits every prompt plus a 512-token reply, so the cost router sent all of them to 1B (157 as the cheapest fit, and one as `largest_context`, where the rough token estimate overshot both windows). So this result also restates 1B against 3B.
+- **Conclusion:** price and context size alone aren't a safe basis for routing on this task. A router needs a quality signal, and a router that splits traffic is the next thing to evaluate.
+- **It also found a bug.** One request failed with a `502` when Ollama dropped the connection mid-request, because InferX treated that error as permanent (see Known limitations). It went through on a rerun.
+
+Limitations: one run of each router on one laptop; 43 of 158 questions graded automatically, so the result holds for factual lookups and unanswerable questions, not for prose answers; hypothetical prices; and InferX sends no seed, so determinism relies on temperature 0 (the sanity checks matched the seeded direct runs).
+
+To rerun it (Ollama running with both models, and a TrustBench checkout with its corpus built):
+
+```bash
+TRUSTBENCH_DIR=~/projects/trustbench scripts/eval_routers.sh benchmarks/router-eval
 ```
 
 ## Quickstart
@@ -404,7 +434,8 @@ The `max_small_prompt_chars` threshold in the example is a starting guess, not a
 - **Retries can stack with other layers.** If clients and model servers also retry, attempts multiply. Keep `max_attempts` small.
 - **The cost router estimates tokens from characters.** One token per 4 characters is a rough rule for English; other languages and code can differ a lot. The estimate only picks a backend: reported costs always use the backend's real token counts.
 - **The cost router plans for the worst case reply.** It prices the full `max_tokens` (or `default_output_tokens`), but most replies are shorter, so estimates run high, more so for backends with expensive output.
-- **The cost router knows nothing about quality or latency.** It always prefers the cheapest model that fits, even if a pricier one would answer better or faster. Measuring that trade-off is the planned TrustBench evaluation.
+- **The cost router knows nothing about quality or latency.** It always prefers the cheapest model that fits, even if a pricier one would answer better or faster. On TrustBench's questions this cut the cost by two thirds and halved the graded pass rate (see [Router evaluation](#router-evaluation)).
+- **A dropped connection is treated as a permanent failure.** When a model server closes the connection without answering (httpx's `RemoteProtocolError`), InferX doesn't retry or fall back, and returns a `502`. It is transient and should be retried; found during the router evaluation.
 - **The cost router doesn't skip unhealthy backends up front.** If the cheapest candidate's circuit is open, the request fails over to the next one immediately, without calling it, but the decision is still made by price alone.
 - **The Docker setup reaches a local Ollama only through host networking.** That works on Linux for development but gives up network isolation. The image is also not published to a registry yet.
 - **Costs are estimates, not billing.** They use the token counts each backend reports and the prices in the config file, so prices must be updated by hand when a provider changes them, and discounts like cached input tokens or batch pricing aren't modeled. Floats are used, which is fine for estimates but not for invoices.

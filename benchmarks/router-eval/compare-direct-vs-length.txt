@@ -1,0 +1,21 @@
+baseline   ollama:llama3.2:3b temperature=0.0 seed=0
+candidate  inferx:length temperature=0.0
+dev: 158 examples, k=5
+43 judged examples (115 more need a judge)
+pass rate  baseline 55.8%  candidate 55.8%  difference +0.0 points
+bootstrap  +0.000 [+0.000, +0.000] (95% CI)
+           (with under 100 examples, intervals cover less often than they claim; see the README)
+McNemar    wins 0, losses 0, p = 1.0000
+
+by category (Holm-adjusted across categories; for diagnosis, not the verdict)
+  category       judged  baseline candidate  wins losses       p  adj. p
+  conditional         3         1         1     0      0  1.0000  1.0000
+  lookup             26        13        13     0      0  1.0000  1.0000
+  multi_passage       5         3         3     0      0  1.0000  1.0000
+  unanswerable        9         7         7     0      0  1.0000  1.0000
+
+power: the systems never disagreed, so this run cannot estimate power
+lost (0): -
+won (0): -
+
+verdict: NO SIGNIFICANT CHANGE (p = 1.0000 > alpha 0.05)

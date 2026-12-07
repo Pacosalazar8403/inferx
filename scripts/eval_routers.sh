@@ -46,8 +46,9 @@ start_server() {
     return 1
   fi
   # exec makes the background process InferX itself, so stop_server can kill it.
+  # The log is appended to, so a rerun never erases the logs of a failed run.
   (cd "$INFERX_DIR" && INFERX_CONFIG_PATH="$config" exec .venv/bin/uvicorn inferx.app:app \
-    --host 127.0.0.1 --port "$PORT" --no-access-log) > "$log" 2>&1 &
+    --host 127.0.0.1 --port "$PORT" --no-access-log) >> "$log" 2>&1 &
   server_pid=$!
   for _ in $(seq 1 60); do
     if curl -sf "$URL/health" > /dev/null; then
@@ -66,6 +67,7 @@ start_server() {
 run_router() {
   local label="$1"
   echo "=== $label router: starting InferX with config/eval-$label.toml" >&2
+  echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) starting InferX" >> "$OUTPUT_DIR/inferx-$label.log"
   start_server "$INFERX_DIR/config/eval-$label.toml" "$OUTPUT_DIR/inferx-$label.log"
   (cd "$TRUSTBENCH_DIR" && uv run python -m trustbench.runner data/uccs.jsonl corpus/uccs \
     --model "inferx:$label" --inferx-url "$URL") 2>&1 | tee "$OUTPUT_DIR/run-$label.txt"

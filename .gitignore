@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local logs from scripts/eval_routers.sh (full tracebacks with local paths)
+benchmarks/router-eval/*.log
