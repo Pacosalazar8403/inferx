@@ -1,0 +1,187 @@
+model inferx:length temperature=0.0
+158 dev examples, k=5, cache runs/answers.jsonl (647)
+[1/158] add-001 cached
+[2/158] admissions-001 cached
+[3/158] admissions-002 cached
+[4/158] admissions-003 cached
+[5/158] admissions-004 cached
+[6/158] admissions-005 cached
+[7/158] admissions-006 cached
+[8/158] admissions-009 cached
+[9/158] admissions-011 cached
+[10/158] admissions-012 cached
+[11/158] admissions-013 cached
+[12/158] admissions-014 cached
+[13/158] advising-001 cached
+[14/158] advising-004 cached
+[15/158] advising-005 cached
+[16/158] advising-006 cached
+[17/158] advising-008 cached
+[18/158] advising-009 cached
+[19/158] audit-001 cached
+[20/158] billing-002 cached
+[21/158] billing-003 cached
+[22/158] calendar-001 cached
+[23/158] degree-001 cached
+[24/158] degree-005 cached
+[25/158] degree-006 cached
+[26/158] degree-007 cached
+[27/158] degree-008 cached
+[28/158] degree-009 cached
+[29/158] degree-010 cached
+[30/158] degree-013 cached
+[31/158] degree-014 cached
+[32/158] degree-016 cached
+[33/158] drop-002 cached
+[34/158] drop-003 cached
+[35/158] drop-005 cached
+[36/158] ds-001 cached
+[37/158] ds-002 cached
+[38/158] ds-003 cached
+[39/158] ds-004 cached
+[40/158] ds-005 cached
+[41/158] ds-007 cached
+[42/158] ds-010 cached
+[43/158] finaid-001 cached
+[44/158] finaid-002 cached
+[45/158] finaid-003 cached
+[46/158] finaid-005 cached
+[47/158] finaid-006 cached
+[48/158] finaid-007 cached
+[49/158] finaid-009 cached
+[50/158] finaid-015 cached
+[51/158] finaid-016 cached
+[52/158] finaid-017 cached
+[53/158] finaid-018 cached
+[54/158] finaid-020 cached
+[55/158] finaid-021 cached
+[56/158] finaid-023 cached
+[57/158] finaid-025 cached
+[58/158] finaid-027 cached
+[59/158] finaid-028 cached
+[60/158] finaid-032 cached
+[61/158] finaid-033 cached
+[62/158] finaid-035 cached
+[63/158] finaid-036 cached
+[64/158] grad-001 cached
+[65/158] grad-002 cached
+[66/158] grad-003 cached
+[67/158] grad-004 cached
+[68/158] grad-006 cached
+[69/158] grad-008 cached
+[70/158] grad-010 cached
+[71/158] grad-013 cached
+[72/158] grad-015 cached
+[73/158] health-001 cached
+[74/158] health-002 cached
+[75/158] health-003 cached
+[76/158] health-004 cached
+[77/158] health-005 cached
+[78/158] health-006 cached
+[79/158] health-007 cached
+[80/158] health-008 cached
+[81/158] health-009 cached
+[82/158] health-011 cached
+[83/158] health-013 cached
+[84/158] health-014 cached
+[85/158] health-015 cached
+[86/158] housing-002 cached
+[87/158] housing-003 cached
+[88/158] library-002 cached
+[89/158] library-003 cached
+[90/158] library-004 cached
+[91/158] library-005 cached
+[92/158] library-006 cached
+[93/158] library-008 cached
+[94/158] library-012 cached
+[95/158] library-013 cached
+[96/158] library-014 cached
+[97/158] library-015 cached
+[98/158] library-016 cached
+[99/158] military-001 cached
+[100/158] military-002 cached
+[101/158] military-003 cached
+[102/158] military-004 cached
+[103/158] military-005 cached
+[104/158] parking-002 cached
+[105/158] parking-003 cached
+[106/158] parking-004 cached
+[107/158] parking-007 cached
+[108/158] parking-008 cached
+[109/158] parking-009 cached
+[110/158] parking-010 cached
+[111/158] parking-011 cached
+[112/158] parking-012 cached
+[113/158] parking-013 cached
+[114/158] parking-014 cached
+[115/158] parking-015 cached
+[116/158] prereq-001 cached
+[117/158] records-002 cached
+[118/158] records-005 cached
+[119/158] records-007 cached
+[120/158] records-010 cached
+[121/158] records-011 cached
+[122/158] records-012 cached
+[123/158] records-013 cached
+[124/158] refund-001 cached
+[125/158] reg-001 cached
+[126/158] reg-005 cached
+[127/158] reg-008 cached
+[128/158] reg-009 cached
+[129/158] reg-012 cached
+[130/158] reg-013 cached
+[131/158] reg-014 cached
+[132/158] reg-015 cached
+[133/158] reg-019 cached
+[134/158] tech-001 cached
+[135/158] tech-002 cached
+[136/158] tech-004 cached
+[137/158] tech-005 cached
+[138/158] tech-006 cached
+[139/158] tech-007 cached
+[140/158] tech-008 cached
+[141/158] tech-013 cached
+[142/158] tech-016 cached
+[143/158] transfer-001 cached
+[144/158] tuition-001 cached
+[145/158] tuition-003 cached
+[146/158] tuition-004 cached
+[147/158] tuition-005 cached
+[148/158] tuition-006 cached
+[149/158] tuition-007 cached
+[150/158] tuition-010 cached
+[151/158] tuition-012 7.0s
+[152/158] tuition-014 0.5s
+[153/158] tuition-016 0.6s
+[154/158] tuition-020 1.0s
+[155/158] tuition-021 0.8s
+[156/158] waitlist-001 1.1s
+[157/158] waitlist-002 0.8s
+[158/158] waitlist-003 0.5s
+158 answers: 150 from the cache, 8 new (12.3s, 185 tokens)
+deterministic scorers judged 43 of 158: 24 passed (56%)
+abstained on 44 answerable question(s)
+routed to: ollama-large 158
+route reasons: long_prompt 158
+fallbacks: 0
+cost: $0.039601 for 158 priced answer(s)
+  failed admissions-012: missing n:24
+  failed billing-003: missing n:3, n:5
+  failed calendar-001: missing n:19, n:2027
+  failed finaid-006: missing n:12, n:6, n:9
+  failed finaid-018: answered a question the documents do not answer
+  failed finaid-027: missing pct:67
+  failed grad-004: missing email:advising@uccs.edu, phone:7192553260
+  failed grad-015: missing email:advising@uccs.edu, phone:7192553260
+  failed health-004: missing usd:20
+  failed health-011: missing usd:20
+  failed health-015: missing n:3
+  failed library-002: missing n:24
+  failed library-003: missing n:15, n:9
+  failed library-012: missing n:211
+  failed library-014: missing n:211
+  failed military-004: missing n:33
+  failed tech-016: missing n:5, phone:7192554357
+  failed tuition-016: missing email:bursar@uccs.edu
+  failed tuition-020: answered a question the documents do not answer
+done in 12.7s

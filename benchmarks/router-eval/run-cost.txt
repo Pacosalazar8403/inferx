@@ -1,0 +1,199 @@
+model inferx:cost temperature=0.0
+158 dev examples, k=5, cache runs/answers.jsonl (655)
+[1/158] add-001 cached
+[2/158] admissions-001 14.1s
+[3/158] admissions-002 0.6s
+[4/158] admissions-003 0.4s
+[5/158] admissions-004 0.3s
+[6/158] admissions-005 0.4s
+[7/158] admissions-006 0.7s
+[8/158] admissions-009 0.5s
+[9/158] admissions-011 0.5s
+[10/158] admissions-012 1.1s
+[11/158] admissions-013 1.1s
+[12/158] admissions-014 1.0s
+[13/158] advising-001 0.6s
+[14/158] advising-004 0.5s
+[15/158] advising-005 0.4s
+[16/158] advising-006 0.6s
+[17/158] advising-008 0.6s
+[18/158] advising-009 0.6s
+[19/158] audit-001 0.5s
+[20/158] billing-002 0.6s
+[21/158] billing-003 0.5s
+[22/158] calendar-001 0.5s
+[23/158] degree-001 0.8s
+[24/158] degree-005 0.9s
+[25/158] degree-006 0.9s
+[26/158] degree-007 0.6s
+[27/158] degree-008 0.9s
+[28/158] degree-009 0.7s
+[29/158] degree-010 0.6s
+[30/158] degree-013 0.7s
+[31/158] degree-014 0.4s
+[32/158] degree-016 1.8s
+[33/158] drop-002 0.5s
+[34/158] drop-003 0.6s
+[35/158] drop-005 0.6s
+[36/158] ds-001 1.6s
+[37/158] ds-002 0.5s
+[38/158] ds-003 0.7s
+[39/158] ds-004 0.5s
+[40/158] ds-005 0.5s
+[41/158] ds-007 0.4s
+[42/158] ds-010 0.9s
+[43/158] finaid-001 1.0s
+[44/158] finaid-002 0.5s
+[45/158] finaid-003 0.6s
+[46/158] finaid-005 0.6s
+[47/158] finaid-006 0.5s
+[48/158] finaid-007 0.6s
+[49/158] finaid-009 0.8s
+[50/158] finaid-015 0.5s
+[51/158] finaid-016 0.8s
+[52/158] finaid-017 0.5s
+[53/158] finaid-018 0.6s
+[54/158] finaid-020 0.5s
+[55/158] finaid-021 0.6s
+[56/158] finaid-023 0.9s
+[57/158] finaid-025 0.9s
+[58/158] finaid-027 1.0s
+[59/158] finaid-028 0.5s
+[60/158] finaid-032 0.5s
+[61/158] finaid-033 0.6s
+[62/158] finaid-035 0.5s
+[63/158] finaid-036 0.8s
+[64/158] grad-001 0.7s
+[65/158] grad-002 0.6s
+[66/158] grad-003 0.4s
+[67/158] grad-004 0.9s
+[68/158] grad-006 0.7s
+[69/158] grad-008 0.5s
+[70/158] grad-010 0.6s
+[71/158] grad-013 0.6s
+[72/158] grad-015 0.7s
+[73/158] health-001 0.7s
+[74/158] health-002 0.8s
+[75/158] health-003 0.6s
+[76/158] health-004 0.4s
+[77/158] health-005 0.5s
+[78/158] health-006 1.2s
+[79/158] health-007 0.6s
+[80/158] health-008 1.2s
+[81/158] health-009 1.0s
+[82/158] health-011 0.8s
+[83/158] health-013 0.4s
+[84/158] health-014 0.6s
+[85/158] health-015 0.7s
+[86/158] housing-002 0.7s
+[87/158] housing-003 0.6s
+[88/158] library-002 0.7s
+[89/158] library-003 0.6s
+[90/158] library-004 0.7s
+[91/158] library-005 1.1s
+[92/158] library-006 0.8s
+[93/158] library-008 0.7s
+[94/158] library-012 1.0s
+[95/158] library-013 0.7s
+[96/158] library-014 0.6s
+[97/158] library-015 0.5s
+[98/158] library-016 0.7s
+[99/158] military-001 0.5s
+[100/158] military-002 0.5s
+[101/158] military-003 0.5s
+[102/158] military-004 0.8s
+[103/158] military-005 1.3s
+[104/158] parking-002 0.5s
+[105/158] parking-003 0.4s
+[106/158] parking-004 0.8s
+[107/158] parking-007 0.6s
+[108/158] parking-008 0.6s
+[109/158] parking-009 0.5s
+[110/158] parking-010 0.8s
+[111/158] parking-011 0.5s
+[112/158] parking-012 0.6s
+[113/158] parking-013 0.3s
+[114/158] parking-014 0.7s
+[115/158] parking-015 0.7s
+[116/158] prereq-001 0.7s
+[117/158] records-002 0.5s
+[118/158] records-005 0.6s
+[119/158] records-007 0.5s
+[120/158] records-010 0.6s
+[121/158] records-011 1.4s
+[122/158] records-012 0.5s
+[123/158] records-013 0.5s
+[124/158] refund-001 0.2s
+[125/158] reg-001 0.7s
+[126/158] reg-005 1.2s
+[127/158] reg-008 0.6s
+[128/158] reg-009 0.4s
+[129/158] reg-012 0.7s
+[130/158] reg-013 0.3s
+[131/158] reg-014 0.4s
+[132/158] reg-015 0.7s
+[133/158] reg-019 0.4s
+[134/158] tech-001 0.5s
+[135/158] tech-002 0.6s
+[136/158] tech-004 2.4s
+[137/158] tech-005 0.5s
+[138/158] tech-006 2.1s
+[139/158] tech-007 0.7s
+[140/158] tech-008 0.7s
+[141/158] tech-013 0.6s
+[142/158] tech-016 0.4s
+[143/158] transfer-001 0.6s
+[144/158] tuition-001 0.4s
+[145/158] tuition-003 1.1s
+[146/158] tuition-004 1.1s
+[147/158] tuition-005 0.6s
+[148/158] tuition-006 0.9s
+[149/158] tuition-007 0.8s
+[150/158] tuition-010 0.8s
+[151/158] tuition-012 1.0s
+[152/158] tuition-014 0.8s
+[153/158] tuition-016 0.7s
+[154/158] tuition-020 2.5s
+[155/158] tuition-021 0.7s
+[156/158] waitlist-001 1.7s
+[157/158] waitlist-002 0.5s
+[158/158] waitlist-003 1.0s
+158 answers: 1 from the cache, 157 new (124.8s, 6197 tokens)
+deterministic scorers judged 43 of 158: 12 passed (28%)
+abstained on 5 answerable question(s)
+routed to: ollama-small 158
+route reasons: cheapest_fit 157, largest_context 1
+fallbacks: 0
+cost: $0.013598 for 158 priced answer(s)
+  failed admissions-011: answered a question the documents do not answer
+  failed admissions-012: missing n:24
+  failed advising-009: answered a question the documents do not answer
+  failed audit-001: answered a question the documents do not answer
+  failed billing-003: missing n:3, n:5
+  failed calendar-001: missing n:19
+  failed degree-016: missing n:1, n:29, n:30, n:59, n:60, n:89, n:90
+  failed finaid-001: missing n:4509
+  failed finaid-006: missing n:12, n:6, n:9
+  failed finaid-015: answered a question the documents do not answer
+  failed finaid-016: answered a question the documents do not answer
+  failed finaid-018: answered a question the documents do not answer
+  failed finaid-027: missing pct:67
+  failed grad-004: missing email:advising@uccs.edu, phone:7192553260
+  failed grad-015: missing email:advising@uccs.edu, phone:7192553260
+  failed health-004: missing usd:20
+  failed health-011: missing usd:20
+  failed health-013: missing usd:10
+  failed health-015: missing n:3
+  failed library-002: missing n:24
+  failed library-003: missing n:15
+  failed library-012: missing n:211
+  failed library-014: missing n:211
+  failed military-001: missing n:1606, n:1607, n:30, n:33
+  failed military-004: missing n:33
+  failed parking-004: missing n:500
+  failed parking-014: missing n:10
+  failed parking-015: missing n:10
+  failed tech-016: missing n:5, phone:7192554357
+  failed tuition-016: missing email:bursar@uccs.edu
+  failed tuition-020: answered a question the documents do not answer
+done in 125.4s

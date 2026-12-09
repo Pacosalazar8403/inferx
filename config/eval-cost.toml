@@ -1,0 +1,54 @@
+# Router evaluation, candidate: the cost router, run through TrustBench
+# (python -m trustbench.runner ... --model inferx:cost).
+#
+# Identical to eval-length.toml except for [routing], so the router is the only
+# difference between the two systems. The cost router always has fallbacks (the
+# other fitting candidates); TrustBench records any fallback per answer.
+#
+# The prices are HYPOTHETICAL. Both models run locally for free; these prices
+# assume the 3B model costs 3 times as much as the 1B model (roughly in line
+# with their parameter counts), so the evaluation can report what routing
+# would cost if they were hosted. They are not any provider's real prices.
+
+[routing]
+strategy = "cost"
+candidates = ["ollama-small", "ollama-large"]
+default_output_tokens = 512
+
+[retry]
+max_attempts = 3
+base_delay_seconds = 0.5
+max_delay_seconds = 4.0
+
+[circuit_breaker]
+failure_threshold = 5
+cooldown_seconds = 30.0
+
+# A 3B answer once took over 3 minutes on this laptop, so the budgets are
+# generous: a timeout would fail the run rather than change an answer.
+[limits]
+request_timeout_seconds = 300.0
+
+[[backends]]
+type = "openai"
+name = "ollama-small"
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.2:1b"
+timeout_seconds = 240.0
+max_context_tokens = 2048
+
+[backends.pricing]
+usd_per_million_input_tokens = 0.10
+usd_per_million_output_tokens = 0.20
+
+[[backends]]
+type = "openai"
+name = "ollama-large"
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.2:3b"
+timeout_seconds = 240.0
+max_context_tokens = 2048
+
+[backends.pricing]
+usd_per_million_input_tokens = 0.30
+usd_per_million_output_tokens = 0.60

@@ -1,0 +1,21 @@
+baseline   inferx:length temperature=0.0
+candidate  inferx:cost temperature=0.0
+dev: 158 examples, k=5
+43 judged examples (115 more need a judge)
+pass rate  baseline 55.8%  candidate 27.9%  difference -27.9 points
+bootstrap  -0.279 [-0.419, -0.140] (95% CI)
+           (with under 100 examples, intervals cover less often than they claim; see the README)
+McNemar    wins 0, losses 12, p = 0.0005
+
+by category (Holm-adjusted across categories; for diagnosis, not the verdict)
+  category       judged  baseline candidate  wins losses       p  adj. p
+  conditional         3         1         0     0      1  1.0000  1.0000
+  lookup             26        13         9     0      4  0.1250  0.3750
+  multi_passage       5         3         1     0      2  0.5000  1.0000
+  unanswerable        9         7         2     0      5  0.0625  0.2500
+
+power: at 43 examples and a 27.9% disagreement rate, a drop of 22.6 points or more is detected 80% of the time
+lost (12): admissions-011, advising-009, audit-001, degree-016, finaid-001, finaid-015, finaid-016, health-013, military-001, parking-004, parking-014, parking-015
+won (0): -
+
+verdict: REGRESSION (p = 0.0005 <= alpha 0.05)
