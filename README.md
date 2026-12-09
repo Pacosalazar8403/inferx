@@ -17,7 +17,7 @@ InferX sits between client applications and multiple language model backends. Ea
 - Two routing strategies behind one `Router` interface, chosen in the config; with `"model": "auto"` the router decides, and clients can also name a backend directly
   - Length router (the default and the baseline): short prompts go to a small backend and long prompts go to a large one
   - Cost router: each request goes to the cheapest candidate backend whose context window fits the estimated prompt plus the reply allowance; the other fitting candidates become fallbacks, cheapest first
-- Retries with exponential backoff and full jitter for transient failures (timeouts, connection errors, `408`, `429`, `5xx`); permanent failures (other `4xx`, malformed responses) are never retried
+- Retries with exponential backoff and full jitter for transient failures (timeouts, connection errors, connections the server drops without answering, `408`, `429`, `5xx`); permanent failures (other `4xx`, malformed responses) are never retried
 - Fallback to other backends, in a configured order (or cheapest first with the cost router), when the routed backend keeps failing with transient errors (only for `"auto"` requests)
 - Circuit breakers per backend: after repeated failures, a backend is skipped instantly for a cooldown period, then tested with a single probe request before traffic returns
 - A total time budget per request across retries, backoff waits, and fallbacks; when it runs out, in-progress work is cancelled and the client gets a `504`
@@ -92,7 +92,7 @@ Does routing to the cheapest model that fits save money without hurting answers?
 - **The largest group of losses (5 of 12) was questions the documents don't answer.** 3B says so for 7 of 9 of them; 1B makes up an answer for 7 of 9. The cheap model's failure is overconfidence, not just weaker answers.
 - **Each router sent everything to one model.** Every prompt is longer than the length router's 200-character threshold, so all of them went to 3B, and 1B's context window fits every prompt plus a 512-token reply, so the cost router sent all of them to 1B (157 as the cheapest fit, and one as `largest_context`, where the rough token estimate overshot both windows). So this result also restates 1B against 3B.
 - **Conclusion:** price and context size alone aren't a safe basis for routing on this task. A router needs a quality signal, and a router that splits traffic is the next thing to evaluate.
-- **It also found a bug.** One request failed with a `502` when Ollama dropped the connection mid-request, because InferX treated that error as permanent (see Known limitations). It went through on a rerun.
+- **It also found a bug.** One request failed with a `502` when Ollama dropped the connection mid-request, because InferX treated that error (httpx's `RemoteProtocolError`) as permanent and didn't retry it. It went through on a rerun, and dropped connections are now retried.
 
 Limitations: one run of each router on one laptop; 43 of 158 questions graded automatically, so the result holds for factual lookups and unanswerable questions, not for prose answers; hypothetical prices; and InferX sends no seed, so determinism relies on temperature 0 (the sanity checks matched the seeded direct runs).
 
@@ -435,7 +435,6 @@ The `max_small_prompt_chars` threshold in the example is a starting guess, not a
 - **The cost router estimates tokens from characters.** One token per 4 characters is a rough rule for English; other languages and code can differ a lot. The estimate only picks a backend: reported costs always use the backend's real token counts.
 - **The cost router plans for the worst case reply.** It prices the full `max_tokens` (or `default_output_tokens`), but most replies are shorter, so estimates run high, more so for backends with expensive output.
 - **The cost router knows nothing about quality or latency.** It always prefers the cheapest model that fits, even if a pricier one would answer better or faster. On TrustBench's questions this cut the cost by two thirds and halved the graded pass rate (see [Router evaluation](#router-evaluation)).
-- **A dropped connection is treated as a permanent failure.** When a model server closes the connection without answering (httpx's `RemoteProtocolError`), InferX doesn't retry or fall back, and returns a `502`. It is transient and should be retried; found during the router evaluation.
 - **The cost router doesn't skip unhealthy backends up front.** If the cheapest candidate's circuit is open, the request fails over to the next one immediately, without calling it, but the decision is still made by price alone.
 - **The Docker setup reaches a local Ollama only through host networking.** That works on Linux for development but gives up network isolation. The image is also not published to a registry yet.
 - **Costs are estimates, not billing.** They use the token counts each backend reports and the prices in the config file, so prices must be updated by hand when a provider changes them, and discounts like cached input tokens or batch pricing aren't modeled. Floats are used, which is fine for estimates but not for invoices.
