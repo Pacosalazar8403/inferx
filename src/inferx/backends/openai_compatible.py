@@ -50,8 +50,12 @@ class OpenAICompatibleBackend(Backend):
 
         try:
             response = await self._client.post("/chat/completions", json=payload)
-        except (httpx2.TimeoutException, httpx2.NetworkError) as error:
-            # The server was unreachable or too slow. Trying again may work.
+        except (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError) as error:
+            # The server was unreachable, too slow, or closed the connection
+            # without answering (RemoteProtocolError, for example when a model
+            # server restarts or drops a busy connection). Trying again may work.
+            # RemoteProtocolError is not a NetworkError in httpx, so it's listed
+            # on its own; LocalProtocolError (our side broke the protocol) is not.
             raise BackendError(
                 f"backend '{self.name}' could not be reached: {error!r}",
                 retryable=True,
