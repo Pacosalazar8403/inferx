@@ -1,8 +1,15 @@
 """The interface every model backend must implement."""
 
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 
-from inferx.schemas import ChatCompletionRequest, ChatCompletionResponse
+from inferx.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChoiceDelta,
+    ChunkChoice,
+)
 
 
 class BackendError(Exception):
@@ -26,6 +33,37 @@ class BackendError(Exception):
         self.status_code = status_code
 
 
+def chunks_from_response(response: ChatCompletionResponse) -> list[ChatCompletionChunk]:
+    """A complete response, as the chunks a stream would have sent.
+
+    The whole reply arrives in one chunk, then a chunk that ends it, then one
+    with the usage, the same order a real stream uses.
+    """
+    choice = response.choices[0]
+
+    def chunk(choices: list[ChunkChoice], **extra: object) -> ChatCompletionChunk:
+        return ChatCompletionChunk(
+            id=response.id,
+            created=response.created,
+            model=response.model,
+            choices=choices,
+            **extra,
+        )
+
+    return [
+        chunk(
+            [
+                ChunkChoice(
+                    index=0,
+                    delta=ChoiceDelta(role="assistant", content=choice.message.content),
+                )
+            ]
+        ),
+        chunk([ChunkChoice(index=0, delta=ChoiceDelta(), finish_reason=choice.finish_reason)]),
+        chunk([], usage=response.usage),
+    ]
+
+
 class Backend(ABC):
     """A service that can generate chat completions.
 
@@ -39,6 +77,17 @@ class Backend(ABC):
     @abstractmethod
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         """Generate a reply for the given conversation."""
+
+    async def stream(self, request: ChatCompletionRequest) -> AsyncIterator[ChatCompletionChunk]:
+        """Generate a reply as a stream of chunks.
+
+        The last chunk carries the usage when the backend reports it. This
+        default waits for the whole reply and sends it as one chunk, so every
+        backend can stream; backends that can do better override it.
+        """
+        response = await self.complete(request)
+        for chunk in chunks_from_response(response):
+            yield chunk
 
     async def aclose(self) -> None:
         """Release resources the backend holds, like open connections.
