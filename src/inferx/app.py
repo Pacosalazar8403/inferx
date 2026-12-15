@@ -155,6 +155,67 @@ app = FastAPI(
 )
 
 
+def finish_request(request: Request, status_code: int, start: float) -> None:
+    """Record a finished request's metrics and write its "request completed" log line."""
+    duration_seconds = time.perf_counter() - start
+    route = route_template(request)
+    metrics: Metrics = request.app.state.metrics
+    metrics.http_requests.labels(
+        method=request.method,
+        route=route,
+        status=str(status_code),
+    ).inc()
+    metrics.http_request_duration.labels(method=request.method, route=route).observe(
+        duration_seconds
+    )
+
+    level = logging.DEBUG if request.url.path in _PROBE_PATHS else logging.INFO
+    logger.log(
+        level,
+        "request completed",
+        extra={
+            "method": request.method,
+            "path": request.url.path,
+            "status": status_code,
+            "latency_ms": round(duration_seconds * 1000, 2),
+            # Set by the chat endpoint. Other routes leave these empty.
+            "backend": getattr(request.state, "backend", None),
+            "route_reason": getattr(request.state, "route_reason", None),
+            "fallback_from": getattr(request.state, "fallback_from", None),
+            "backend_latency_ms": getattr(request.state, "backend_latency_ms", None),
+            # Only set on success. cost_usd stays empty for unpriced backends.
+            "prompt_tokens": getattr(request.state, "prompt_tokens", None),
+            "completion_tokens": getattr(request.state, "completion_tokens", None),
+            "cost_usd": getattr(request.state, "cost_usd", None),
+            # Only set for streams.
+            "time_to_first_token_ms": getattr(request.state, "time_to_first_token_ms", None),
+            "stream_outcome": getattr(request.state, "stream_outcome", None),
+        },
+    )
+
+
+async def finish_after_body(
+    body: AsyncIterator[bytes], request: Request, start: float, request_id: str
+) -> AsyncIterator[bytes]:
+    """Send a streamed body, then record the request once the stream has ended.
+
+    For a stream, the endpoint returns as soon as the first chunk is ready, so
+    logging at that point would report the time to the first chunk as the
+    request's latency, and couldn't say how the stream ended.
+    """
+    try:
+        async for part in body:
+            yield part
+    finally:
+        # The middleware has already reset the request ID by the time the
+        # body is sent, so this log line sets it again.
+        token = set_request_id(request_id)
+        try:
+            finish_request(request, 200, start)
+        finally:
+            reset_request_id(token)
+
+
 @app.middleware("http")
 async def log_requests(
     request: Request,
@@ -169,41 +230,19 @@ async def log_requests(
     try:
         start = time.perf_counter()
         response = await call_next(request)
-        duration_seconds = time.perf_counter() - start
-
         response.headers[REQUEST_ID_HEADER] = request_id
 
-        route = route_template(request)
-        metrics: Metrics = request.app.state.metrics
-        metrics.http_requests.labels(
-            method=request.method,
-            route=route,
-            status=str(response.status_code),
-        ).inc()
-        metrics.http_request_duration.labels(method=request.method, route=route).observe(
-            duration_seconds
-        )
+        if response.headers.get("content-type", "").startswith("text/event-stream"):
+            # call_next returns a streaming response with a body_iterator.
+            response.body_iterator = finish_after_body(  # type: ignore[attr-defined]
+                response.body_iterator,  # type: ignore[attr-defined]
+                request,
+                start,
+                request_id,
+            )
+            return response
 
-        level = logging.DEBUG if request.url.path in _PROBE_PATHS else logging.INFO
-        logger.log(
-            level,
-            "request completed",
-            extra={
-                "method": request.method,
-                "path": request.url.path,
-                "status": response.status_code,
-                "latency_ms": round(duration_seconds * 1000, 2),
-                # Set by the chat endpoint. Other routes leave these empty.
-                "backend": getattr(request.state, "backend", None),
-                "route_reason": getattr(request.state, "route_reason", None),
-                "fallback_from": getattr(request.state, "fallback_from", None),
-                "backend_latency_ms": getattr(request.state, "backend_latency_ms", None),
-                # Only set on success. cost_usd stays empty for unpriced backends.
-                "prompt_tokens": getattr(request.state, "prompt_tokens", None),
-                "completion_tokens": getattr(request.state, "completion_tokens", None),
-                "cost_usd": getattr(request.state, "cost_usd", None),
-            },
-        )
+        finish_request(request, response.status_code, start)
         return response
     finally:
         reset_request_id(token)
@@ -367,9 +406,12 @@ async def relay_stream(
     first: ChatCompletionChunk,
     chunks: AsyncIterator[ChatCompletionChunk],
     *,
+    http_request: Request,
     backend_name: str,
+    started: float,
     deadline: float,
     include_usage: bool,
+    prices: Mapping[str, Pricing],
     metrics: Metrics,
 ) -> AsyncIterator[str]:
     """Send a committed stream to the client, chunk by chunk.
@@ -377,10 +419,18 @@ async def relay_stream(
     There are no retries or fallbacks from here on: the client already has
     part of the reply, and another backend would write a different one. A
     failure ends the stream with an error event instead.
+
+    When the stream ends, its outcome, tokens, and cost are recorded. Only a
+    completed stream is charged, since the backend reports usage at the end.
     """
+    # Until the stream ends some other way, assume the client went away.
+    outcome = "client_disconnected"
+    usage: Usage | None = None
     try:
         chunk = first
         while True:
+            if chunk.usage is not None:
+                usage = chunk.usage
             event = client_event(chunk, include_usage)
             if event is not None:
                 yield event
@@ -391,8 +441,10 @@ async def relay_stream(
                     chunk = await anext(chunks)
             except StopAsyncIteration:
                 break
+        outcome = "completed"
         yield sse_event(DONE)
     except BackendError as error:
+        outcome = "backend_error"
         logger.warning(
             "stream interrupted",
             exc_info=error,
@@ -400,6 +452,7 @@ async def relay_stream(
         )
         yield stream_error_event("The model backend failed during the response.", "backend_error")
     except TimeoutError:
+        outcome = "deadline_exceeded"
         metrics.deadlines_exceeded.labels(backend=backend_name).inc()
         logger.warning("request deadline exceeded during stream", extra={"backend": backend_name})
         yield stream_error_event("The request took too long to complete.", "deadline_exceeded")
@@ -407,6 +460,19 @@ async def relay_stream(
         # Close the backend's stream (and its connection) on every path,
         # including a client that disconnects.
         await chunks.aclose()
+
+        metrics.streams.labels(backend=backend_name, outcome=outcome).inc()
+        state = http_request.state
+        state.stream_outcome = outcome
+        state.backend_latency_ms = elapsed_ms(started)
+        if outcome == "completed" and usage is not None:
+            cost_usd = response_cost(backend_name, usage, prices)
+            metrics.record_usage(
+                backend_name, usage.prompt_tokens, usage.completion_tokens, cost_usd
+            )
+            state.prompt_tokens = usage.prompt_tokens
+            state.completion_tokens = usage.completion_tokens
+            state.cost_usd = cost_usd
 
 
 async def start_stream(
@@ -417,6 +483,7 @@ async def start_stream(
     backends: dict[str, Backend],
     deadline: float,
     request_timeout_seconds: float,
+    prices: Mapping[str, Pricing],
     metrics: Metrics,
 ) -> StreamingResponse:
     """Open a stream from the first candidate that sends a first chunk.
@@ -460,13 +527,22 @@ async def start_stream(
         http_request.state.backend_latency_ms = elapsed_ms(start)
 
     metrics.backend_attempts.labels(backend=backend_name, outcome="success").inc()
+    # Time to first token, from the request's arrival: what a user waits
+    # before anything appears, including any retries and fallbacks.
+    time_to_first_token = time.perf_counter() - start
+    metrics.time_to_first_token.labels(backend=backend_name).observe(time_to_first_token)
+    http_request.state.time_to_first_token_ms = round(time_to_first_token * 1000, 2)
+
     options = chat_request.stream_options
     body = relay_stream(
         first,
         chunks,
+        http_request=http_request,
         backend_name=backend_name,
+        started=start,
         deadline=deadline,
         include_usage=options is not None and options.include_usage,
+        prices=prices,
         metrics=metrics,
     )
     return StreamingResponse(
@@ -518,6 +594,7 @@ async def chat_completions(
             backends,
             deadline,
             request_timeout_seconds,
+            prices,
             metrics,
         )
 
