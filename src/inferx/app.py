@@ -4,6 +4,7 @@ This module creates the FastAPI app and defines its routes.
 """
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -14,17 +15,24 @@ from importlib.metadata import version
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import StreamingResponse
 from starlette.routing import Match
 
 from inferx.backends.base import Backend, BackendError
 from inferx.backends.circuit_breaking import CircuitOpenError
+from inferx.backends.openai_compatible import DONE
 from inferx.config import Settings, load_gateway_config
 from inferx.cost import Pricing, format_cost_usd
 from inferx.gateway_config import build_backends, build_prices, build_router
 from inferx.metrics import CONTENT_TYPE, UNMATCHED_ROUTE, Metrics
 from inferx.observability import configure_logging, reset_request_id, set_request_id
-from inferx.router import Router, UnknownModelError
-from inferx.schemas import ChatCompletionRequest, ChatCompletionResponse, Usage
+from inferx.router import RouteDecision, Router, UnknownModelError
+from inferx.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    Usage,
+)
 
 # Read the version from the installed package metadata (which comes from
 # pyproject.toml), so the version number lives in exactly one place.
@@ -35,6 +43,10 @@ REQUEST_ID_HEADER = "X-Request-ID"
 # Estimated cost of a successful response, in US dollars. Only sent when the
 # backend that answered has prices configured.
 COST_HEADER = "X-InferX-Cost"
+
+# Streams are sent as server-sent events. Caches and proxies must pass each
+# event on as soon as it arrives instead of holding the response back.
+STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 # Accept a caller's request ID only if it's short and uses safe characters,
 # so it can't be used to inject fake entries into the logs.
@@ -247,7 +259,222 @@ def metrics_endpoint(request: Request) -> Response:
     return Response(content=metrics.render(), media_type=CONTENT_TYPE)
 
 
-@app.post("/v1/chat/completions")
+def handle_backend_error(
+    error: BackendError,
+    *,
+    index: int,
+    candidates: list[str],
+    headers: dict[str, str],
+    metrics: Metrics,
+) -> None:
+    """Count a failed attempt, then return to try the next candidate, or raise a 502.
+
+    Only fall back when the backend's health is the problem. A permanent
+    failure would likely repeat, and silently moving traffic elsewhere could
+    hide a misconfiguration.
+    """
+    backend_name = candidates[index]
+    metrics.backend_attempts.labels(backend=backend_name, outcome=failure_outcome(error)).inc()
+
+    if error.retryable and index + 1 < len(candidates):
+        next_backend = candidates[index + 1]
+        metrics.fallbacks.labels(from_backend=backend_name, to_backend=next_backend).inc()
+        logger.warning(
+            "falling back to another backend",
+            exc_info=error,
+            extra={
+                "backend": backend_name,
+                "fallback_to": next_backend,
+                "backend_status_code": error.status_code,
+            },
+        )
+        return
+
+    # The full error goes to the server's logs. The client only gets a
+    # generic message, so internal details never leak.
+    logger.warning(
+        "backend request failed",
+        exc_info=error,
+        extra={
+            "backend": backend_name,
+            "retryable": error.retryable,
+            "backend_status_code": error.status_code,
+        },
+    )
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="The model backend failed to respond.",
+        headers=headers,
+    ) from error
+
+
+def deadline_exceeded(
+    http_request: Request,
+    decision: RouteDecision,
+    request_timeout_seconds: float,
+    metrics: Metrics,
+) -> HTTPException:
+    """Count and log a request that ran out of time, and build its 504."""
+    metrics.deadlines_exceeded.labels(backend=http_request.state.backend).inc()
+    logger.warning(
+        "request deadline exceeded",
+        extra={
+            "backend": http_request.state.backend,
+            "request_timeout_seconds": request_timeout_seconds,
+        },
+    )
+    return HTTPException(
+        status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+        detail="The request took too long to complete.",
+        headers=routing_headers(
+            http_request.state.backend,
+            decision.reason,
+            http_request.state.fallback_from,
+        ),
+    )
+
+
+def sse_event(data: str) -> str:
+    """One server-sent event."""
+    return f"data: {data}\n\n"
+
+
+def stream_error_event(message: str, error_type: str) -> str:
+    """The event that ends a stream that failed after it started.
+
+    The status code and headers were sent with the first chunk, so an error
+    can only be reported inside the stream. It has no [DONE] after it, so
+    clients can't mistake a cut-off reply for a complete one.
+    """
+    return sse_event(json.dumps({"error": {"message": message, "type": error_type}}))
+
+
+def client_event(chunk: ChatCompletionChunk, include_usage: bool) -> str | None:
+    """A chunk as the client should see it, or None to skip it.
+
+    Backends always end with a usage chunk, which cost tracking needs. The
+    client only gets usage if it asked for it with stream_options.
+    """
+    if not include_usage:
+        if not chunk.choices:
+            return None
+        if chunk.usage is not None:
+            chunk = chunk.model_copy(update={"usage": None})
+    return sse_event(chunk.model_dump_json(exclude_none=True))
+
+
+async def relay_stream(
+    first: ChatCompletionChunk,
+    chunks: AsyncIterator[ChatCompletionChunk],
+    *,
+    backend_name: str,
+    deadline: float,
+    include_usage: bool,
+    metrics: Metrics,
+) -> AsyncIterator[str]:
+    """Send a committed stream to the client, chunk by chunk.
+
+    There are no retries or fallbacks from here on: the client already has
+    part of the reply, and another backend would write a different one. A
+    failure ends the stream with an error event instead.
+    """
+    try:
+        chunk = first
+        while True:
+            event = client_event(chunk, include_usage)
+            if event is not None:
+                yield event
+            try:
+                # The same deadline as the whole request. It never spans a
+                # yield, so the time the client takes to read doesn't count.
+                async with asyncio.timeout_at(deadline):
+                    chunk = await anext(chunks)
+            except StopAsyncIteration:
+                break
+        yield sse_event(DONE)
+    except BackendError as error:
+        logger.warning(
+            "stream interrupted",
+            exc_info=error,
+            extra={"backend": backend_name, "retryable": error.retryable},
+        )
+        yield stream_error_event("The model backend failed during the response.", "backend_error")
+    except TimeoutError:
+        metrics.deadlines_exceeded.labels(backend=backend_name).inc()
+        logger.warning("request deadline exceeded during stream", extra={"backend": backend_name})
+        yield stream_error_event("The request took too long to complete.", "deadline_exceeded")
+    finally:
+        # Close the backend's stream (and its connection) on every path,
+        # including a client that disconnects.
+        await chunks.aclose()
+
+
+async def start_stream(
+    chat_request: ChatCompletionRequest,
+    http_request: Request,
+    decision: RouteDecision,
+    candidates: list[str],
+    backends: dict[str, Backend],
+    deadline: float,
+    request_timeout_seconds: float,
+    metrics: Metrics,
+) -> StreamingResponse:
+    """Open a stream from the first candidate that sends a first chunk.
+
+    Until a first chunk arrives nothing has been sent to the client, so
+    retries, fallbacks, and the deadline work exactly as for a normal request
+    and end in a 502 or 504. The first chunk is the commit point.
+    """
+    start = time.perf_counter()
+    try:
+        async with asyncio.timeout_at(deadline):
+            for index, backend_name in enumerate(candidates):
+                fallback_from = decision.backend if index > 0 else None
+                http_request.state.backend = backend_name
+                http_request.state.fallback_from = fallback_from
+                headers = routing_headers(backend_name, decision.reason, fallback_from)
+
+                chunks = backends[backend_name].stream(chat_request)
+                try:
+                    first = await anext(chunks)
+                except StopAsyncIteration:
+                    empty = BackendError(f"backend '{backend_name}' sent an empty stream")
+                    handle_backend_error(
+                        empty, index=index, candidates=candidates, headers=headers, metrics=metrics
+                    )
+                    continue
+                except BackendError as error:
+                    await chunks.aclose()
+                    handle_backend_error(
+                        error, index=index, candidates=candidates, headers=headers, metrics=metrics
+                    )
+                    continue
+                break
+            else:
+                # The loop always breaks or raises, because there is always at
+                # least one candidate. This line only exists to make that explicit.
+                raise AssertionError("no backend candidates")
+    except TimeoutError as error:
+        raise deadline_exceeded(http_request, decision, request_timeout_seconds, metrics) from error
+    finally:
+        http_request.state.backend_latency_ms = elapsed_ms(start)
+
+    metrics.backend_attempts.labels(backend=backend_name, outcome="success").inc()
+    options = chat_request.stream_options
+    body = relay_stream(
+        first,
+        chunks,
+        backend_name=backend_name,
+        deadline=deadline,
+        include_usage=options is not None and options.include_usage,
+        metrics=metrics,
+    )
+    return StreamingResponse(
+        body, media_type="text/event-stream", headers={**headers, **STREAM_HEADERS}
+    )
+
+
+@app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(
     chat_request: ChatCompletionRequest,
     http_request: Request,
@@ -257,11 +484,12 @@ async def chat_completions(
     prices: Annotated[dict[str, Pricing], Depends(get_prices)],
     request_timeout_seconds: Annotated[float, Depends(get_request_timeout)],
     metrics: Annotated[Metrics, Depends(get_metrics)],
-) -> ChatCompletionResponse:
+) -> ChatCompletionResponse | StreamingResponse:
     """Route a chat request to a backend, falling back if it keeps failing.
 
     Everything (retries, backoff waits, and fallbacks) must finish within
-    the request's time budget, or the request ends with a 504.
+    the request's time budget, or the request ends with a 504. With
+    "stream": true, the reply is sent as server-sent events.
     """
     try:
         decision = router.route(chat_request)
@@ -277,10 +505,25 @@ async def chat_completions(
 
     # The routed backend first, then any fallbacks, in order.
     candidates = [decision.backend, *decision.fallbacks]
+    # One absolute deadline for the whole request, so it also covers a stream
+    # after its first chunk.
+    deadline = asyncio.get_running_loop().time() + request_timeout_seconds
+
+    if chat_request.stream:
+        return await start_stream(
+            chat_request,
+            http_request,
+            decision,
+            candidates,
+            backends,
+            deadline,
+            request_timeout_seconds,
+            metrics,
+        )
 
     start = time.perf_counter()
     try:
-        async with asyncio.timeout(request_timeout_seconds):
+        async with asyncio.timeout_at(deadline):
             for index, backend_name in enumerate(candidates):
                 fallback_from = decision.backend if index > 0 else None
 
@@ -292,46 +535,10 @@ async def chat_completions(
                 try:
                     result = await backends[backend_name].complete(chat_request)
                 except BackendError as error:
-                    metrics.backend_attempts.labels(
-                        backend=backend_name, outcome=failure_outcome(error)
-                    ).inc()
-                    has_next_candidate = index + 1 < len(candidates)
-
-                    # Only fall back when the backend's health is the problem.
-                    # A permanent failure would likely repeat, and silently moving
-                    # traffic elsewhere could hide a misconfiguration.
-                    if error.retryable and has_next_candidate:
-                        next_backend = candidates[index + 1]
-                        metrics.fallbacks.labels(
-                            from_backend=backend_name, to_backend=next_backend
-                        ).inc()
-                        logger.warning(
-                            "falling back to another backend",
-                            exc_info=True,
-                            extra={
-                                "backend": backend_name,
-                                "fallback_to": next_backend,
-                                "backend_status_code": error.status_code,
-                            },
-                        )
-                        continue
-
-                    # The full error goes to the server's logs. The client only gets
-                    # a generic message, so internal details never leak.
-                    logger.warning(
-                        "backend request failed",
-                        exc_info=True,
-                        extra={
-                            "backend": backend_name,
-                            "retryable": error.retryable,
-                            "backend_status_code": error.status_code,
-                        },
+                    handle_backend_error(
+                        error, index=index, candidates=candidates, headers=headers, metrics=metrics
                     )
-                    raise HTTPException(
-                        status_code=status.HTTP_502_BAD_GATEWAY,
-                        detail="The model backend failed to respond.",
-                        headers=headers,
-                    ) from error
+                    continue
 
                 metrics.backend_attempts.labels(backend=backend_name, outcome="success").inc()
 
@@ -357,22 +564,6 @@ async def chat_completions(
     except TimeoutError as error:
         # The budget ran out. asyncio.timeout already cancelled whatever was
         # in progress (an HTTP call, a backoff wait), all the way down.
-        metrics.deadlines_exceeded.labels(backend=http_request.state.backend).inc()
-        logger.warning(
-            "request deadline exceeded",
-            extra={
-                "backend": http_request.state.backend,
-                "request_timeout_seconds": request_timeout_seconds,
-            },
-        )
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="The request took too long to complete.",
-            headers=routing_headers(
-                http_request.state.backend,
-                decision.reason,
-                http_request.state.fallback_from,
-            ),
-        ) from error
+        raise deadline_exceeded(http_request, decision, request_timeout_seconds, metrics) from error
     finally:
         http_request.state.backend_latency_ms = elapsed_ms(start)
