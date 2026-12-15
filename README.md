@@ -13,6 +13,7 @@ InferX sits between client applications and multiple language model backends. Ea
 ### Current features
 
 - OpenAI-compatible `POST /v1/chat/completions` endpoint (subset of the format)
+- Streaming with `"stream": true`: the reply arrives as server-sent events in OpenAI's chunk format, with retries and fallback only until the first chunk (see [Streaming](#streaming))
 - Multiple backends at once, described in a TOML config file
 - Two routing strategies behind one `Router` interface, chosen in the config; with `"model": "auto"` the router decides, and clients can also name a backend directly
   - Length router (the default and the baseline): short prompts go to a small backend and long prompts go to a large one
@@ -22,12 +23,12 @@ InferX sits between client applications and multiple language model backends. Ea
 - Circuit breakers per backend: after repeated failures, a backend is skipped instantly for a cooldown period, then tested with a single probe request before traffic returns
 - A total time budget per request across retries, backoff waits, and fallbacks; when it runs out, in-progress work is cancelled and the client gets a `504`
 - Cost tracking: per-backend prices (US dollars per million input and output tokens) in the config, with the estimated cost of every successful response in an `X-InferX-Cost` header, the request log, and a Prometheus counter. Backends without prices report unknown cost, never zero
-- Prometheus metrics at `/metrics`: request rate and latency histograms, backend outcomes, retries, fallbacks, deadlines, current circuit breaker states, tokens, and estimated cost
+- Prometheus metrics at `/metrics`: request rate and latency histograms, backend outcomes, retries, fallbacks, deadlines, current circuit breaker states, tokens, estimated cost, time to first token, and how streams ended
 - Docker Compose setup that runs InferX and Prometheus together, with a traffic script to try it out
 - An open-loop load generator and rate sweep script, with measured results and their method in [`benchmarks/`](benchmarks/README.md)
 - Router evaluation with [TrustBench](https://github.com/Pacosalazar8403/trustbench): a script that runs both routers over the same questions and compares answer quality and cost (see [Router evaluation](#router-evaluation))
 - `X-InferX-Backend`, `X-InferX-Route-Reason`, and `X-InferX-Fallback-From` response headers show which backend answered, why, and whether it was a fallback, including on failures; `X-InferX-Cost` shows the estimated cost of a successful response
-- Structured JSON logs with one line per request: request ID, status, route decision, fallback, total latency, backend latency, token counts, and estimated cost
+- Structured JSON logs with one line per request: request ID, status, route decision, fallback, total latency, backend latency, token counts, and estimated cost, plus time to first token and how the stream ended for streams
 - Request IDs on every log line, including retries, fallbacks, circuit breaker changes, and deadlines, generated per request or reused from a safe incoming `X-Request-ID` header, and returned to the caller
 - OpenAI-compatible HTTP backend that works with Ollama, vLLM, and hosted model APIs
 - Mock backend with simulated latency and forced failures (retryable or permanent), used for tests and CI
@@ -43,7 +44,6 @@ InferX sits between client applications and multiple language model backends. Ea
 - Multiple worker processes with shared metrics and circuit breaker state
 - Ollama in its own container in the Compose setup
 - Grafana dashboards for the metrics
-- Streaming responses for the chat endpoint
 - Routing by cost budget and latency target
 - A router that uses a quality signal, not only price and context size, evaluated the same way
 - Per-key rate limiting and response caching (Redis)
@@ -122,6 +122,16 @@ curl -s -i http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 The `x-inferx-backend`, `x-inferx-route-reason`, `x-inferx-cost`, and `x-request-id` headers show which backend handled the request, why, its estimated cost in US dollars, and the ID to search for in the logs. The built-in mock backends have made-up prices, so the cost header works without any setup. Interactive API docs are available at http://127.0.0.1:8000/docs, and metrics at http://127.0.0.1:8000/metrics.
+
+To stream the reply, add `"stream": true`. `-N` makes curl print each event as it arrives:
+
+```bash
+curl -s -N http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "auto", "stream": true, "messages": [{"role": "user", "content": "Hello InferX"}]}'
+```
+
+Each event is a `chat.completion.chunk` holding the next piece of the reply, and the stream ends with `data: [DONE]`.
 
 ### Using real models with Ollama
 
@@ -237,6 +247,28 @@ The circuit breaker has three states:
 - **open:** after `failure_threshold` requests in a row fail (each after its retries), requests skip the backend for `cooldown_seconds`
 - **half-open:** after the cooldown, exactly one probe request is sent. If it succeeds the circuit closes; if it fails the circuit opens again
 
+## Streaming
+
+With `"stream": true`, the reply is sent as server-sent events (`text/event-stream`) in OpenAI's chunk format, ending with `data: [DONE]`. Clients that also send `"stream_options": {"include_usage": true}` get a last chunk with the token counts, as in OpenAI's API.
+
+Streaming changes one thing about failures: once the first chunk has been sent, the status code and headers are already on their way to the client. So **the first chunk is the commit point**:
+
+- **Before the first chunk,** nothing has been sent, so retries, fallback, circuit breakers, and the deadline work exactly as for any request, and a failure is a normal `502` or `504` with the usual headers.
+- **After the first chunk,** there are no retries or fallbacks: the client already has part of one model's reply, and another attempt would write a different one. If the backend fails or the time budget runs out, InferX sends a last event, `data: {"error": {"message": ..., "type": "backend_error"}}` (or `"deadline_exceeded"`), and no `[DONE]`, so clients can tell the reply was cut off.
+- **One time budget** (`request_timeout_seconds`) covers the whole request, stream included. For OpenAI-compatible backends, `timeout_seconds` limits each wait between chunks, so a model that keeps streaming isn't cut off just for being slow overall.
+- **Cost comes at the end.** Headers are sent before the reply exists, so streams have no `X-InferX-Cost` header. Tokens and cost come from the backend's last chunk, and go in the log line and the metrics when the stream completes.
+- **The log line is written when the stream ends,** with the whole duration and how it ended: `completed`, `backend_error`, `deadline_exceeded`, or `client_disconnected`.
+
+Measured once through InferX on a laptop (RTX 3060 Laptop GPU, 6 GB) with Ollama, warm models, and the prompt "In five sentences, explain what a circuit breaker does in software.":
+
+| Model | First token | Whole reply | Tokens out | Outcome |
+|---|---|---|---|---|
+| `llama3.2:1b` | 20 ms | 1,193 ms | 170 | `completed` |
+| `llama3.2:3b` | 44 ms | 1,250 ms | 112 | `completed` |
+| `llama3.2:3b`, client hung up after 1 s | 65 ms | 1,000 ms | not charged | `client_disconnected` |
+
+With streaming, text starts appearing after tens of milliseconds instead of after the whole reply. Ollama reports usage at the end of a stream, so streamed requests are charged like any other.
+
 ## Observed behavior with real models
 
 A manual run with `ollama-small` pointed at an unused port (so it always fails), retries with a `0.5` second base delay, and a circuit breaker that opens after 2 failures. Four identical short prompts were sent in a row:
@@ -265,6 +297,8 @@ Requests 2 to 4 are the fair comparison, since the model was warm for all of the
 | `inferx_circuit_breaker_state` | gauge | `backend`, `state` | `1` for each backend's current circuit state (`closed`, `open`, `half_open`), `0` for the others |
 | `inferx_tokens_total` | counter | `backend`, `kind` | Tokens in successful responses, by `prompt` or `completion`, as reported by the backend that answered |
 | `inferx_cost_usd_total` | counter | `backend` | Estimated cost of successful responses, in US dollars. Backends without prices are not counted |
+| `inferx_time_to_first_token_seconds` | histogram | `backend` | For streams, the time from the request's arrival to its first chunk, including retries and fallbacks |
+| `inferx_streams_total` | counter | `backend`, `outcome` | Streams after their first chunk, by how they ended: `completed`, `backend_error`, `deadline_exceeded`, or `client_disconnected` |
 
 Labels only ever hold a small, fixed set of values. Requests to unknown paths are counted under `route="unmatched"` rather than their raw path, so random URLs can't create unlimited time series. The latency buckets span 10 milliseconds to 60 seconds, since model requests range from milliseconds to a cold start of about 25 seconds.
 
@@ -279,6 +313,12 @@ histogram_quantile(0.95, sum by (le) (rate(inferx_http_request_duration_seconds_
 
 # What happened at each backend
 sum by (backend, outcome) (inferx_backend_attempts_total)
+
+# p95 time to first token for streams
+histogram_quantile(0.95, sum by (le) (rate(inferx_time_to_first_token_seconds_bucket[5m])))
+
+# Streams that didn't complete, by how they ended
+sum by (outcome) (rate(inferx_streams_total{outcome!="completed"}[5m]))
 
 # Estimated spend per backend over the last hour, in US dollars
 sum by (backend) (increase(inferx_cost_usd_total[1h]))
@@ -298,6 +338,8 @@ InferX writes JSON logs to the terminal, one object per line. Every log line wri
 ```
 
 `latency_ms` is the total time inside InferX, and `backend_latency_ms` is the time spent waiting on backends (including retries and fallbacks), so the difference is the gateway's own overhead. `backend` is the backend that answered (or was being tried when the request ended), and `fallback_from` is the routed backend it replaced, if any. `prompt_tokens` and `completion_tokens` come from the backend's response, and `cost_usd` is the estimated cost, charged to the backend that answered. They're empty when the request failed, and `cost_usd` is also empty when that backend has no prices.
+
+For a stream, the line is written when the stream ends, so `latency_ms` covers the whole stream. Two more fields are set: `time_to_first_token_ms`, the time to the first chunk (including retries and fallbacks), and `stream_outcome`, which is `completed`, `backend_error`, `deadline_exceeded`, or `client_disconnected`. Tokens and cost are only set for completed streams.
 
 Other log lines:
 
@@ -439,6 +481,10 @@ The `max_small_prompt_chars` threshold in the example is a starting guess, not a
 - **The Docker setup reaches a local Ollama only through host networking.** That works on Linux for development but gives up network isolation. The image is also not published to a registry yet.
 - **Costs are estimates, not billing.** They use the token counts each backend reports and the prices in the config file, so prices must be updated by hand when a provider changes them, and discounts like cached input tokens or batch pricing aren't modeled. Floats are used, which is fine for estimates but not for invoices.
 - **Only successful responses are charged.** Failed attempts, retries, and timed-out requests are counted as free, but some hosted APIs bill for them, so real spend can be higher.
+- **Interrupted streams aren't charged.** Usage arrives in a stream's last chunk, so a stream that breaks, runs out of time, or loses its client has unknown cost, even though the backend may bill for the tokens it already sent.
+- **Streams aren't retried after their first chunk.** This is deliberate, so a client never gets two models' replies spliced together, but a backend that fails mid-reply costs the client that reply.
+- **A stream's HTTP status is `200` once it starts,** even if it's cut off later, so `inferx_http_requests_total` counts interrupted streams as successes. `inferx_streams_total` shows how they really ended.
+- **The mid-stream error event is InferX's own.** It's shaped like OpenAI's error object, but a client that doesn't look for it only sees a reply that stops without `[DONE]`.
 - **The mock backend counts tokens as words.** Its costs only show the mechanics, not real token counts.
 - **Cost lives in in-memory counters.** It resets on restart and isn't broken down per client; long-term history comes from Prometheus or the logs.
 
