@@ -3,16 +3,20 @@
 RetryingBackend wraps any other backend. When the inner backend fails with
 a retryable error, it waits a random amount of time and tries again, up to
 a fixed number of attempts. Permanent failures are raised immediately.
+
+Streams are retried only until their first chunk arrives. After that, part
+of the reply may already be on its way to the client, and a second attempt
+would produce a different reply, so later failures are raised as they are.
 """
 
 import asyncio
 import logging
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 from inferx.backends.base import Backend, BackendError
-from inferx.schemas import ChatCompletionRequest, ChatCompletionResponse
+from inferx.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
 
 logger = logging.getLogger(__name__)
 
@@ -84,25 +88,57 @@ class RetryingBackend(Backend):
             try:
                 return await self._inner.complete(request)
             except BackendError as error:
-                out_of_attempts = attempt >= self._policy.max_attempts
-                if not error.retryable or out_of_attempts:
-                    raise
-
-                delay = self._policy.delay_for(attempt, self._random_fraction())
-                logger.warning(
-                    "retrying backend request",
-                    extra={
-                        "backend": self.name,
-                        "attempt": attempt,
-                        "max_attempts": self._policy.max_attempts,
-                        "delay_seconds": round(delay, 3),
-                        "backend_status_code": error.status_code,
-                    },
-                )
-                if self._on_retry is not None:
-                    self._on_retry()
-                await self._sleep(delay)
+                await self._wait_or_raise(error, attempt)
                 attempt += 1
+
+    async def stream(self, request: ChatCompletionRequest) -> AsyncIterator[ChatCompletionChunk]:
+        """Retry opening the stream until its first chunk, then relay the rest."""
+        attempt = 1
+        while True:
+            chunks = self._inner.stream(request)
+            try:
+                first = await anext(chunks)
+            except StopAsyncIteration:
+                # An empty stream has nothing to relay.
+                return
+            except BackendError as error:
+                await chunks.aclose()
+                await self._wait_or_raise(error, attempt)
+                attempt += 1
+                continue
+            break
+
+        try:
+            yield first
+            # From here on, failures are not retried: the client may already
+            # have part of this reply.
+            async for chunk in chunks:
+                yield chunk
+        finally:
+            # Release the inner stream (and its connection) even when the
+            # client stops reading early.
+            await chunks.aclose()
+
+    async def _wait_or_raise(self, error: BackendError, attempt: int) -> None:
+        """Re-raise a failure that shouldn't be retried, or wait before the next attempt."""
+        out_of_attempts = attempt >= self._policy.max_attempts
+        if not error.retryable or out_of_attempts:
+            raise error
+
+        delay = self._policy.delay_for(attempt, self._random_fraction())
+        logger.warning(
+            "retrying backend request",
+            extra={
+                "backend": self.name,
+                "attempt": attempt,
+                "max_attempts": self._policy.max_attempts,
+                "delay_seconds": round(delay, 3),
+                "backend_status_code": error.status_code,
+            },
+        )
+        if self._on_retry is not None:
+            self._on_retry()
+        await self._sleep(delay)
 
     async def aclose(self) -> None:
         await self._inner.aclose()
