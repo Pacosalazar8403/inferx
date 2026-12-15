@@ -53,6 +53,10 @@ class MockBackendConfig(BaseModel):
     latency_seconds: float = Field(default=0.0, ge=0)
     fail: bool = False
     retryable_failures: bool = True
+    # Streams only: the wait between words, and how many words to send
+    # before failing on purpose (left out: never).
+    chunk_delay_seconds: float = Field(default=0.0, ge=0)
+    fail_after_chunks: int | None = Field(default=None, ge=0)
     # How many tokens (prompt plus reply) one request may use. Required for
     # backends the cost router can choose.
     max_context_tokens: int | None = Field(default=None, gt=0)
@@ -296,6 +300,8 @@ def build_backend(config: MockBackendConfig | OpenAIBackendConfig) -> Backend:
             latency_seconds=config.latency_seconds,
             fail=config.fail,
             retryable_failures=config.retryable_failures,
+            chunk_delay_seconds=config.chunk_delay_seconds,
+            fail_after_chunks=config.fail_after_chunks,
         )
 
     api_key = None

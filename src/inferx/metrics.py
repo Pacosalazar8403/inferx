@@ -114,6 +114,20 @@ class Metrics:
             ["backend", "kind"],
             registry=self.registry,
         )
+        self.time_to_first_token = Histogram(
+            "inferx_time_to_first_token_seconds",
+            "Time from a streamed request's arrival to its first chunk, in seconds, "
+            "including retries and fallbacks.",
+            ["backend"],
+            buckets=LATENCY_BUCKETS,
+            registry=self.registry,
+        )
+        self.streams = Counter(
+            "inferx_streams",
+            "Streamed responses after their first chunk, by how they ended.",
+            ["backend", "outcome"],
+            registry=self.registry,
+        )
         self.cost = Counter(
             "inferx_cost_usd",
             "Estimated cost of successful responses, in US dollars. "
