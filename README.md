@@ -4,7 +4,7 @@
 
 An LLM inference gateway with cost-aware routing, fault tolerance, and reproducible benchmarks.
 
-> **Status:** early development. Features listed under *Planned* are not built yet.
+> **Status:** working end to end. Features listed under *Planned* are not built yet.
 
 ## What it does
 
