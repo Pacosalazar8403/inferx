@@ -96,6 +96,12 @@ class Metrics:
             ["backend"],
             registry=self.registry,
         )
+        self.backend_retries_skipped = Counter(
+            "inferx_backend_retries_skipped",
+            "Retries skipped because their wait would outlast the request's time budget.",
+            ["backend"],
+            registry=self.registry,
+        )
         self.fallbacks = Counter(
             "inferx_fallbacks",
             "Requests moved from one backend to another after transient failures.",

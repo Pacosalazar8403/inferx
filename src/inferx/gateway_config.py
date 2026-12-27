@@ -327,20 +327,26 @@ def build_backends(config: GatewayConfig, metrics: Metrics | None = None) -> dic
 
     The breaker wraps the retries, so one breaker failure means one request
     that still failed after all of its retries. If metrics are given, every
-    retry is counted per backend.
+    retry, and every retry skipped for lack of time, is counted per backend.
     """
     policy = config.retry.to_policy()
     backends: dict[str, Backend] = {}
     for backend_config in config.backends:
-        # Look up this backend's retry counter now, inside the loop. A lambda
+        # Look up this backend's retry counters now, inside the loop. A lambda
         # here would look up the name only when called, after the loop ended,
         # and every backend would count its retries under the last name.
-        on_retry = (
-            metrics.backend_retries.labels(backend=backend_config.name).inc
-            if metrics is not None
-            else None
+        on_retry = on_retry_skipped = None
+        if metrics is not None:
+            on_retry = metrics.backend_retries.labels(backend=backend_config.name).inc
+            on_retry_skipped = metrics.backend_retries_skipped.labels(
+                backend=backend_config.name
+            ).inc
+        retrying = RetryingBackend(
+            build_backend(backend_config),
+            policy,
+            on_retry=on_retry,
+            on_retry_skipped=on_retry_skipped,
         )
-        retrying = RetryingBackend(build_backend(backend_config), policy, on_retry=on_retry)
         breaker = CircuitBreaker(
             name=backend_config.name,
             failure_threshold=config.circuit_breaker.failure_threshold,
