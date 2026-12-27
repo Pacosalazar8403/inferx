@@ -21,7 +21,7 @@ InferX sits between client applications and multiple language model backends. Ea
 - Retries with exponential backoff and full jitter for transient failures (timeouts, connection errors, connections the server drops without answering, `408`, `429`, `5xx`); permanent failures (other `4xx`, malformed responses) are never retried
 - Fallback to other backends, in a configured order (or cheapest first with the cost router), when the routed backend keeps failing with transient errors (only for `"auto"` requests)
 - Circuit breakers per backend: after repeated failures, a backend is skipped instantly for a cooldown period, then tested with a single probe request before traffic returns
-- A total time budget per request across retries, backoff waits, and fallbacks; when it runs out, in-progress work is cancelled and the client gets a `504`
+- A total time budget per request across retries, backoff waits, and fallbacks; when it runs out, in-progress work is cancelled and the client gets a `504`. A retry whose wait would outlast the budget is skipped, so the time left goes to a fallback instead
 - Cost tracking: per-backend prices (US dollars per million input and output tokens) in the config, with the estimated cost of every successful response in an `X-InferX-Cost` header, the request log, and a Prometheus counter. Backends without prices report unknown cost, never zero
 - Prometheus metrics at `/metrics`: request rate and latency histograms, backend outcomes, retries, fallbacks, deadlines, current circuit breaker states, tokens, estimated cost, time to first token, and how streams ended
 - Docker Compose setup that runs InferX and Prometheus together, with a traffic script to try it out
@@ -232,7 +232,7 @@ CircuitBreakerBackend  ->  RetryingBackend  ->  backend (Ollama, vLLM, mock, ...
 1. **Circuit breaker:** if the backend's circuit is open, fail immediately without calling it
 2. **Retries:** on a transient failure, wait (exponential backoff with full jitter) and try again, up to `max_attempts`
 3. **Fallback:** if the backend still fails with a transient error, the endpoint tries the next fallback backend
-4. **Deadline:** all of the above must finish within `request_timeout_seconds`. If time runs out, whatever is in progress (an HTTP call or a backoff wait) is cancelled, and the client gets a `504`
+4. **Deadline:** all of the above must finish within `request_timeout_seconds`. If time runs out, whatever is in progress (an HTTP call or a backoff wait) is cancelled, and the client gets a `504`. The retry layer also knows the deadline: when the wait before a retry would reach it, the retry is skipped and the request moves on to its fallbacks right away
 
 Each layer only counts a failure as "unhealthy" if it's transient. Permanent failures (like a `400` caused by the request) are not retried, don't trigger fallback, and count as a healthy response for the circuit breaker, since the backend did respond. A cancelled request (for example, from the deadline) doesn't count for or against a backend's health.
 
@@ -292,6 +292,7 @@ Requests 2 to 4 are the fair comparison, since the model was warm for all of the
 | `inferx_http_request_duration_seconds` | histogram | `method`, `route` | Time to handle each request |
 | `inferx_backend_attempts_total` | counter | `backend`, `outcome` | Requests sent to each backend (after its retries), by `success`, `retryable_failure`, `permanent_failure`, or `circuit_open` |
 | `inferx_backend_retries_total` | counter | `backend` | Retries of transient failures |
+| `inferx_backend_retries_skipped_total` | counter | `backend` | Retries skipped because their wait would outlast the request's time budget |
 | `inferx_fallbacks_total` | counter | `from_backend`, `to_backend` | Requests moved to another backend |
 | `inferx_deadline_exceeded_total` | counter | `backend` | Requests that ran out of their time budget |
 | `inferx_circuit_breaker_state` | gauge | `backend`, `state` | `1` for each backend's current circuit state (`closed`, `open`, `half_open`), `0` for the others |
@@ -344,6 +345,7 @@ For a stream, the line is written when the stream ends, so `latency_ms` covers t
 Other log lines:
 
 - `retrying backend request`: a transient failure is being retried, with the attempt number, the wait before the next attempt, and the backend's status code
+- `skipping retry, not enough time left`: a retry was skipped because its wait would reach the deadline, with the wait, the time that was left, and the backend's status code
 - `falling back to another backend`: a backend kept failing with transient errors (or its circuit was open), with the failing backend, the next one to try, and the full error
 - `backend request failed`: the request failed for good, with the full error, whether it was `retryable`, and the backend's status code
 - `request deadline exceeded`: the time budget ran out, with the backend being tried and the budget
@@ -443,6 +445,8 @@ Retry settings (all optional, applied to every backend):
 
 Each wait is a random amount between zero and the current cap ("full jitter"), so retries from many requests spread out instead of arriving at the same moment.
 
+Retries never wait past the request's deadline (`request_timeout_seconds`). If the wait before a retry would end at or after it, the retry could never run, so it's skipped, and the request moves on to its fallbacks with the time that's left instead of sleeping until it's cancelled.
+
 Circuit breaker settings (all optional, applied to every backend):
 
 - `failure_threshold`: consecutive failed requests (each after its retries) before the circuit opens (default 5)
@@ -464,7 +468,7 @@ The `max_small_prompt_chars` threshold in the example is a starting guess, not a
 ## Known limitations
 
 - **One worker process.** Measured capacity is about 270 requests per second. Running several workers would raise it, but each worker would have its own metrics registry and circuit breakers, so Prometheus would see per-worker numbers and circuits would open independently in each one.
-- **Retries don't know the remaining time budget.** A retry can start even when it can't finish before the deadline, and is then cancelled. Passing the remaining budget down so retries can skip themselves (deadline propagation) would avoid that wasted work.
+- **A retry is skipped only when its wait alone would reach the deadline.** InferX can't know how long the attempt itself will take, so a retry that starts with little time left can still be cancelled partway through.
 - **Circuit breaker state is per process and in memory.** A restart resets every circuit to closed.
 - **The circuit breaker counts consecutive failures.** A backend that fails intermittently (for example, every other request) never trips it. A failure rate over a time window would catch that case.
 - **The circuit breaker metric shows the last known state.** A circuit only moves from `open` to `half_open` when a request arrives after its cooldown, so with no traffic, the metric keeps reporting `open`.
