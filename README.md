@@ -4,8 +4,6 @@
 
 An LLM inference gateway with cost-aware routing, fault tolerance, and reproducible benchmarks.
 
-> **Status:** early development. Features listed under *Planned* are not built yet.
-
 ## What it does
 
 InferX sits between client applications and multiple language model backends. Each request is routed to a backend by a configurable strategy (by prompt length, or to the cheapest backend that fits), while the gateway handles failures and records latency, token usage, and estimated cost for every request.
@@ -459,7 +457,7 @@ Prices (optional, per backend), in a `[backends.pricing]` table placed right aft
 
 API keys never go in the config file. Set `api_key_env` to the name of an environment variable, and InferX reads the key from that variable at startup.
 
-The `max_small_prompt_chars` threshold in the example is a starting guess, not a tuned value. Choosing it from measured cost and quality data is part of the planned work.
+The `max_small_prompt_chars` threshold in the example is a starting guess, not a tuned value. The [router evaluation](#router-evaluation) compares the length and cost strategies, but doesn't tune this threshold.
 
 ## Known limitations
 
