@@ -23,6 +23,7 @@ from inferx.backends.circuit_breaking import CircuitOpenError
 from inferx.backends.openai_compatible import DONE
 from inferx.config import Settings, load_gateway_config
 from inferx.cost import Pricing, format_cost_usd
+from inferx.deadline import deadline_scope
 from inferx.gateway_config import build_backends, build_prices, build_router
 from inferx.metrics import CONTENT_TYPE, UNMATCHED_ROUTE, Metrics
 from inferx.observability import configure_logging, reset_request_id, set_request_id
@@ -494,7 +495,9 @@ async def start_stream(
     """
     start = time.perf_counter()
     try:
-        async with asyncio.timeout_at(deadline):
+        # Enforces the deadline and tells the retry wrappers about it, so they
+        # can skip a retry that couldn't finish in time.
+        async with deadline_scope(deadline):
             for index, backend_name in enumerate(candidates):
                 fallback_from = decision.backend if index > 0 else None
                 http_request.state.backend = backend_name
@@ -600,7 +603,9 @@ async def chat_completions(
 
     start = time.perf_counter()
     try:
-        async with asyncio.timeout_at(deadline):
+        # Enforces the deadline and tells the retry wrappers about it, so they
+        # can skip a retry that couldn't finish in time.
+        async with deadline_scope(deadline):
             for index, backend_name in enumerate(candidates):
                 fallback_from = decision.backend if index > 0 else None
 
