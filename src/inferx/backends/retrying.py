@@ -7,6 +7,11 @@ a fixed number of attempts. Permanent failures are raised immediately.
 Streams are retried only until their first chunk arrives. After that, part
 of the reply may already be on its way to the client, and a second attempt
 would produce a different reply, so later failures are raised as they are.
+
+Retries also respect the request's deadline. If the wait before a retry
+would end at or after the deadline, the retry could never run, so it's
+skipped and the failure is raised right away. That leaves the remaining time
+for a fallback backend instead of spending it asleep.
 """
 
 import asyncio
@@ -16,6 +21,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 from inferx.backends.base import Backend, BackendError
+from inferx.deadline import current_deadline
 from inferx.schemas import ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse
 
 logger = logging.getLogger(__name__)
@@ -23,6 +29,7 @@ logger = logging.getLogger(__name__)
 SleepFunction = Callable[[float], Awaitable[None]]
 RandomFunction = Callable[[], float]
 RetryCallback = Callable[[], None]
+Clock = Callable[[], float]
 
 
 @dataclass(frozen=True)
@@ -63,8 +70,12 @@ class RetryPolicy:
 class RetryingBackend(Backend):
     """A backend that retries another backend's retryable failures.
 
-    on_retry, if given, is called once for every retry. It lets other code
-    (like metrics) count retries without this class knowing about it.
+    on_retry, if given, is called once for every retry, and on_retry_skipped
+    once for every retry skipped because the deadline is too close. They let
+    other code (like metrics) count them without this class knowing about it.
+
+    clock must be the clock the deadline is on. It defaults to the event
+    loop's clock, which is the one asyncio.timeout_at uses.
     """
 
     def __init__(
@@ -74,6 +85,8 @@ class RetryingBackend(Backend):
         sleep: SleepFunction = asyncio.sleep,
         random_fraction: RandomFunction = random.random,
         on_retry: RetryCallback | None = None,
+        on_retry_skipped: RetryCallback | None = None,
+        clock: Clock | None = None,
     ) -> None:
         self.name = inner.name
         self._inner = inner
@@ -81,6 +94,8 @@ class RetryingBackend(Backend):
         self._sleep = sleep
         self._random_fraction = random_fraction
         self._on_retry = on_retry
+        self._on_retry_skipped = on_retry_skipped
+        self._clock = clock
 
     async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         attempt = 1
@@ -126,6 +141,25 @@ class RetryingBackend(Backend):
             raise error
 
         delay = self._policy.delay_for(attempt, self._random_fraction())
+        deadline = current_deadline()
+        if deadline is not None:
+            remaining = deadline - self._now()
+            if delay >= remaining:
+                # The deadline would cancel this retry before it started.
+                logger.warning(
+                    "skipping retry, not enough time left",
+                    extra={
+                        "backend": self.name,
+                        "attempt": attempt,
+                        "delay_seconds": round(delay, 3),
+                        "remaining_seconds": round(max(remaining, 0.0), 3),
+                        "backend_status_code": error.status_code,
+                    },
+                )
+                if self._on_retry_skipped is not None:
+                    self._on_retry_skipped()
+                raise error
+
         logger.warning(
             "retrying backend request",
             extra={
@@ -139,6 +173,11 @@ class RetryingBackend(Backend):
         if self._on_retry is not None:
             self._on_retry()
         await self._sleep(delay)
+
+    def _now(self) -> float:
+        if self._clock is not None:
+            return self._clock()
+        return asyncio.get_running_loop().time()
 
     async def aclose(self) -> None:
         await self._inner.aclose()
